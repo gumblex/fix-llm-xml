@@ -21,6 +21,13 @@ import fix_llm_xml
 st_tag_name = st.from_regex(r'[a-zA-Z_][a-zA-Z0-9_.-]*', fullmatch=True)
 st_char_no_controls = st.characters(codec='utf-8', exclude_categories=('Cc',))
 st_unquoted_attr_value = st.from_regex(r'[A-Za-z0-9_.:-]*', fullmatch=True)
+st_nonempty_non_cdata_prefix = st.text(
+    alphabet=st_char_no_controls,
+    min_size=1,
+    max_size=20,
+).filter(
+    lambda s: fix_llm_xml.CDATA_PREFIX_RE.match(s) is None
+)
 
 
 @st.composite
@@ -224,6 +231,8 @@ def xml_with_cdata_tag(draw, close_style='combo', root=None, tname=None, content
     assume(f'<{root}' not in content)
     assume(f'</{root}>' not in content)
 
+    if close_style in ('bracket', 'double_bracket', 'bracket_space'):
+        assume(not content.endswith(']'))
     if close_style == 'combo':
         inner = f"<![CDATA[{content}]]>"
         close = f"</{tname}>"
@@ -232,6 +241,15 @@ def xml_with_cdata_tag(draw, close_style='combo', root=None, tname=None, content
         close = f"</{tname}>"
     elif close_style == 'residue_space':
         inner = f"<![CDATA[{content}]]> "
+        close = f"</{tname}>"
+    elif close_style == 'bracket':
+        inner = f"<![CDATA[{content}]"
+        close = f"</{tname}>"
+    elif close_style == 'double_bracket':
+        inner = f"<![CDATA[{content}]]"
+        close = f"</{tname}>"
+    elif close_style == 'bracket_space':
+        inner = f"<![CDATA[{content}]] "
         close = f"</{tname}>"
     elif close_style == 'cdata_close':
         inner = f"<![CDATA[{content}</CDATA>"
@@ -872,7 +890,39 @@ class TestCdataStartTag(unittest.TestCase):
     @given(xml_with_cdata_tag(close_style='plain'))
     def test_cdata_plain_close(self, case):
         """Plain `</name>` without any CDATA end works and outputs standard CDATA."""
+        # v1.3 起关闭标签前紧邻的裸 `]` / `]]` 会被当作 CDATA 结束残留删除，
+        # 该行为由 bracket* 用例覆盖；这里排除结尾 `]` 以保持本用例语义
+        assume(not case['content'].endswith(']'))
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
+        extracted = parse_and_extract_text(fixed, case['tname'])
+        self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
+
+    @given(xml_with_cdata_tag(close_style='bracket'))
+    def test_cdata_bracket_close(self, case):
+        """v1.3: a bare `]` right before the close tag is stripped as CDATA-end
+        residue and the output uses the standard `]]>` form."""
+        fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
+        extracted = parse_and_extract_text(fixed, case['tname'])
+        self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
+
+    @given(xml_with_cdata_tag(close_style='double_bracket'))
+    def test_cdata_double_bracket_close(self, case):
+        """v1.3: a bare `]]` right before the close tag is stripped as CDATA-end
+        residue and the output uses the standard `]]>` form."""
+        fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
+        extracted = parse_and_extract_text(fixed, case['tname'])
+        self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
+
+    @given(xml_with_cdata_tag(close_style='bracket_space'))
+    def test_cdata_bracket_space_close(self, case):
+        """v1.3: bare `]]` plus whitespace before the close tag is stripped."""
+        fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
         extracted = parse_and_extract_text(fixed, case['tname'])
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
 
@@ -890,6 +940,7 @@ class TestCdataStartTag(unittest.TestCase):
         assume(f'<{tname}' not in content)
         assume(f'<{root}' not in content)
         assume(f'</{root}>' not in content)
+        assume(not content.endswith(']'))
         foreign = 'other'
         xml = f"<{root}><{tname}><![CDATA[{content}<{foreign}></{foreign}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
@@ -987,6 +1038,7 @@ class TestNativeCdata(unittest.TestCase):
     def test_native_cdata_missing_end(self, root, tname, cdata_content):
         """Missing `]]>` is repaired by finding the close tag."""
         assume(root != tname)
+        assume(not cdata_content.endswith(']'))
         xml = f"<{root}><{tname}><![CDATA[{cdata_content}</{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
         self.assertTrue(is_parseable_by_lxml(fixed))
@@ -994,6 +1046,27 @@ class TestNativeCdata(unittest.TestCase):
         elem = root_elem.find(tname)
         self.assertIsNotNone(elem)
         self.assertEqual(elem.text, cdata_content)
+
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st.text(alphabet=st_char_no_controls, max_size=30).filter(
+            lambda s: ']]>' not in s and not s.endswith(']')),
+        st.sampled_from([']', ']]']),
+    )
+    def test_native_cdata_trailing_bracket_residue_stripped(
+            self, root, tname, content, residue):
+        """v1.3: bare `]` / `]]` left before the closing tag of an unterminated
+        native CDATA section are stripped as CDATA-end residue."""
+        assume(root != tname)
+        assume('</' not in content)
+        xml = f"<{root}><{tname}>x<![CDATA[{content}{residue}</{tname}></{root}>"
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        root_elem = etree.fromstring(fixed)
+        elem = root_elem.find(tname)
+        self.assertIsNotNone(elem, f"No {tname} in {fixed!r}")
+        self.assertEqual(elem.text, f'x{content}')
 
 
 class TestTextTagBoundaries(unittest.TestCase):
@@ -1051,6 +1124,108 @@ class TestTextTagBoundaries(unittest.TestCase):
         inner_root = root_elem.find(root)
         self.assertIsNotNone(inner_root, f"No inner {root} found in {fixed!r}")
         self.assertEqual(inner_root.text or '', xml_unescape(middle))
+
+
+class TestCdataShieldInTextTag(unittest.TestCase):
+    """v1.3: scan-level protection of embedded CDATA sections inside pure text
+    tags (design §6.2).
+
+    When the embedded section closes (`]]>`) before the text tag's own closing
+    tag, the whole section is absorbed as one text chunk, so tag-like text
+    inside it (same-name / ancestor / foreign start tags) can never trigger the
+    implicit-close or same-name-split rules. On output the content is still
+    plain entity-escaped text.
+    """
+
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st_nonempty_non_cdata_prefix,
+        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.sampled_from(['same_name', 'ancestor', 'foreign']),
+    )
+    def test_tags_inside_embedded_cdata_stay_text(
+            self, root, tname, prefix, inner, suffix, kind):
+        """Same-name / ancestor / foreign start tags inside an embedded CDATA
+        section stay text: the text tag is neither implicitly closed nor split,
+        the full content is recoverable, and the result is idempotent."""
+        assume(root != tname)
+        for part in (prefix, inner, suffix):
+            assume('<' not in part)
+        assume(']]>' not in inner)  # 保证 CDATA 段在嵌入标签之后才闭合
+
+        if kind == 'same_name':
+            embedded = f'<{tname} attr="x">'
+        elif kind == 'ancestor':
+            embedded = f'<{root}>'
+        else:
+            embedded = '<foreign_tag>'
+        content = f"{prefix}<![CDATA[{inner}{embedded}{inner}]]>{suffix}"
+        xml = f"<{root}><{tname}>{content}</{tname}></{root}>"
+
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
+        try:
+            root_elem = etree.fromstring(fixed)
+        except etree.XMLSyntaxError:
+            if '&' in fixed:
+                assume(False)
+            self.fail(f"lxml cannot parse: {fixed!r}")
+
+        children = root_elem.findall(tname)
+        self.assertEqual(len(children), 1,
+                         f"text tag split despite CDATA shield: {fixed!r}")
+        extracted = ''.join(children[0].itertext())
+        self.assertEqual(
+            extracted, xml_unescape(content),
+            f"CDATA-shielded content not preserved.\nXML: {xml!r}\nFixed: {fixed!r}")
+
+        fixed2 = fix_llm_xml.fix_xml_with_text_tags(fixed, text_tags=[tname])
+        self.assertEqual(fixed, fixed2,
+                         f"Not idempotent:\nFirst: {fixed}\nSecond: {fixed2}")
+
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st_nonempty_non_cdata_prefix,
+        st.text(alphabet=st_char_no_controls, max_size=20),
+    )
+    def test_unterminated_section_falls_back(self, root, tname, prefix, inner):
+        """If the embedded section never closes (no `]]>` in the remaining
+        document), fall back to the old behavior: only the prefix becomes text,
+        scanning continues token by token, and the tag closes at its own
+        `</tname>`."""
+        assume(root != tname)
+        for part in (prefix, inner):
+            assume('<' not in part and ']]>' not in part)
+        xml = f"<{root}><{tname}>{prefix}<![CDATA[{inner}</{tname}></{root}>"
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        extracted = parse_and_extract_text(fixed, tname)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted, xml_unescape(f"{prefix}<![CDATA[{inner}"))
+
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st_nonempty_non_cdata_prefix,
+        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_char_no_controls, max_size=20),
+    )
+    def test_section_closing_after_own_close_falls_back(
+            self, root, tname, prefix, inner, tail):
+        """If the section's `]]>` lies beyond this tag's own closing tag, the
+        tag closes at `</tname>` and the later `]]>` stays outside as escaped
+        text."""
+        assume(root != tname)
+        for part in (prefix, inner, tail):
+            assume('<' not in part and ']]>' not in part)
+        xml = f"<{root}><{tname}>{prefix}<![CDATA[{inner}</{tname}>{tail}]]></{root}>"
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        extracted = parse_and_extract_text(fixed, tname)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(extracted, xml_unescape(f"{prefix}<![CDATA[{inner}"))
 
 
 class TestEscapeCdataEnds(unittest.TestCase):

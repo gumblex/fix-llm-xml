@@ -621,6 +621,26 @@ class TestFixXmlPlainTextTags(unittest.TestCase):
         result = fix_llm_xml.fix_xml_with_text_tags(xml, ["code"])
         self.assertIn("<code/>", result)
 
+    def test_text_tag_cdata_end(self):
+        """CDATA end in text is preserved as-is"""
+        for candidate in (
+            ']]>',
+            ']]',
+            ']',
+            '</CDATA>',
+        ):
+            with self.subTest(candidate=candidate):
+                xml_test = "<root><code>hello%s</code></root>" % candidate
+                xml_output = "<root><code>hello%s</code></root>" % escape_xml(candidate)
+                self.assertEqual(
+                    fix_llm_xml.fix_xml_with_text_tags(xml_test, ["code"]), xml_output
+                )
+
+    def test_text_tag_cdata_not_end(self):
+        xml = '<A><B>0<![CDATA[</B>]]></A>'
+        expected = "<A><B>0&lt;![CDATA[</B>]]&gt;</A>"
+        self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, ["B"]), expected)
+
 
 class TestFixXmlCdataStartTags(unittest.TestCase):
     """CDATA start tag behavior: start tag followed by a CDATA-like prefix."""

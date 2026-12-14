@@ -635,7 +635,7 @@ def _consume_text_tag(
             content_start = prefix_match.end()
             section_end = xml.find(CDATA_END, content_start)
             next_own_close = _next_close_after_pos(
-                tokens, closes_of, tname, content_start
+                tokens, closes_of, tname, content_start - 1
             )
             if (
                 section_end != -1
