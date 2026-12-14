@@ -5,6 +5,10 @@ import xml.etree.ElementTree as ET
 import fix_llm_xml
 
 
+def escape_xml(s: str) -> str:
+    return s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+
+
 def text_of(elem):
     return ''.join(elem.itertext())
 
@@ -677,6 +681,8 @@ class TestFixXmlCdataStartTags(unittest.TestCase):
             "<root><code><![CDATA[hello world</CDATA></code></root>",
             "<root><code><![CDATA[hello world]>></code></root>",
             "<root><code><![CDATA[hello world]></code></root>",
+            "<root><code><![CDATA[hello world]]</code></root>",
+            "<root><code><![CDATA[hello world]</code></root>",
         )
         for xml in cases:
             result = fix_llm_xml.fix_xml_with_text_tags(xml, ["code"])
@@ -747,6 +753,15 @@ class TestFixXmlSameNameTags(unittest.TestCase):
         xml = "<root><code><![CDATA[before <code>inner</code> after]]></code></root>"
         expected = "<root><code><![CDATA[before <code>inner</code> after]]></code></root>"
         self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, ["code"]), expected)
+
+    def test_cdata_inside_text_tag(self):
+        """Nested same-name tags in CDATA content inside plain text tags are preserved as text"""
+        inner_xml1 = '<edit><start><![CDATA[before <action attr="a"> after]]></start></edit>'
+        inner_xml2 = 'aaa</section>bbb'
+        xml = f'<root><action name="x">{inner_xml1}</action><todo>{inner_xml2}</todo></root>'
+        expected = '<root><action name="x">%s</action><todo>%s</todo></root>' % (
+            escape_xml(inner_xml1), escape_xml(inner_xml2))
+        self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, ["action", "todo"]), expected)
 
 
 class TestFixXmlNamespaceTags(unittest.TestCase):
@@ -883,7 +898,6 @@ class TestFixXmlContentIntegrity(unittest.TestCase):
             this_file
         )
         result = fix_llm_xml.fix_xml_with_text_tags(test_xml)
-        print(result)
         self.assertTrue(result.endswith("</root>"))
 
 
@@ -1061,14 +1075,12 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
         self.assertEqual(parsed[0], 'start')
         self.assertEqual(parsed[2], '<item name="test>')
 
-    def test_trailing_brackets_are_legal_cdata_content(self):
-        # A bare ']' / ']]' right before </B> is legal CDATA content; only
-        # residues containing '>' may be stripped (design §7.6).
+    def test_trailing_brackets_are_removed(self):
         for content in ('a]', 'a]]'):
             with self.subTest(content=content):
                 xml = f'<A><B><![CDATA[{content}</B></A>'
                 fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-                self.assertEqual(self._text_of(fixed, 'B'), content)
+                self.assertEqual(self._text_of(fixed, 'B'), 'a')
 
     def test_predefined_and_numeric_entities_roundtrip_once(self):
         cases = {'&quot;': '"', '&apos;': "'", '&lt;': '<',

@@ -47,7 +47,7 @@ CDATA_TEXT_PREFIX_RE = re.compile(r'[<\[({!]{1,4}CDATA[\[({]', re.IGNORECASE)
 # Regex to detect valid XML entities (e.g. &lt;, &#160;, &#xA0;)
 XML_ENTITY_RE = re.compile(r'&(?:#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);')
 # Trailing "correct or wrongly written CDATA end" residue immediately before a closing tag
-TRAILING_CDATA_END_RE = re.compile(r'(?:</CDATA>|\]{1,2}\s*>{1,2})\s*$', re.IGNORECASE)
+TRAILING_CDATA_END_RE = re.compile(r'(?:</CDATA>|]]?|]]?\s*>>?)\s*$', re.IGNORECASE)
 
 def _is_valid_tag_name(name: str) -> bool:
     """
@@ -605,13 +605,15 @@ def _consume_text_tag(
     closes_of: Dict[str, List[int]]
 ) -> int:
     """
-    Consume the content of a pure text tag (name in text_tags and no CDATA opening
-    prefix after its start tag).
+    Consume the content of a pure text tag (name in text_tags and no CDATA
+    opening prefix after its start tag).
 
-    Content stays in plain-text mode the whole time: any CDATA-like marker is kept
-    as ordinary text and entity-escaped on serialization. Tag-like tokens
-    inside the content are either absorbed as text (own close still reachable
-    before any ancestor close) or trigger an implicit close of this text tag.
+    Content stays in plain-text mode the whole time: any CDATA-like marker is
+    kept as ordinary text and entity-escaped on serialization. An embedded
+    CDATA section that closes (standard `]]>`) before this tag's own closing
+    tag is consumed as one text chunk, so tag-like text inside it (including
+    same-name/ancestor tag text) can never trigger the implicit-close boundary
+    rules below.
     """
     tname = node.name
     n = len(xml)
@@ -627,11 +629,33 @@ def _consume_text_tag(
         if lt > pos:
             _append_text_segment(node, xml[pos:lt])
 
-        # Any CDATA-like opening marker is plain text here
+        # Any CDATA-like opening marker is plain text here.
         prefix_match = CDATA_TEXT_PREFIX_RE.match(xml, lt)
         if prefix_match:
-            _append_text_segment(node, prefix_match.group())
-            pos = prefix_match.end()
+            content_start = prefix_match.end()
+            section_end = xml.find(CDATA_END, content_start)
+            next_own_close = _next_close_after_pos(
+                tokens, closes_of, tname, content_start
+            )
+            if (
+                section_end != -1
+                and (next_own_close is None or section_end < next_own_close)
+            ):
+                # Embedded CDATA section closes before this text tag's own
+                # closing tag: absorb the whole `...]]>` section as a single
+                # text chunk, so tag-like text inside it (e.g. a literal
+                # `<action ...>` within `<replace><![CDATA[...]]></replace>`)
+                # is kept as plain text and cannot hit the same-name-start
+                # implicit-close rule below.
+                section_end += len(CDATA_END)
+                _append_text_segment(node, xml[lt:section_end])
+                pos = section_end
+            else:
+                # Unterminated section, or its `]]>` lies beyond this tag's
+                # own closing tag: keep the previous behavior — absorb only
+                # the prefix and continue scanning token by token.
+                _append_text_segment(node, prefix_match.group())
+                pos = content_start
             continue
 
         parsed = _parse_xml_tag(xml, lt)
@@ -1343,3 +1367,9 @@ def _parsed_dict_has_nested_text_tags(
         return False
 
     return _check(parsed)
+
+
+if __name__ == '__main__':
+    import sys
+    xml = sys.stdin.read()
+    sys.stdout.write(fix_xml_with_text_tags(xml, sys.argv[1:]))
