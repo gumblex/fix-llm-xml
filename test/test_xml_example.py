@@ -356,11 +356,71 @@ class TestParseXML(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result, {"root": "&foo;"})
 
-    def test_parse_with_expat_rejects_entity_declaration(self):
+    def test_expat_parser_rejects_entity_declaration(self):
         """The strict parser refuses DTD entity declarations."""
         source = b'<!DOCTYPE root [<!ENTITY foo "x">]><root>&foo;</root>'
         with self.assertRaises(expat.ExpatError):
-            fix_llm_xml._parse_with_expat(source)
+            fix_llm_xml.ExpatParser().parse(source)
+
+    def test_text_tag_comment_source_depends_on_process_comments(self):
+        """A recorded comment makes a text tag use its original source."""
+        xml = "<A><code>before<!--note-->after</code></A>"
+
+        result = fix_llm_xml.parse_xml(
+            xml, "A", text_tags=["code"], strip_whitespace=False
+        )
+        self.assertEqual(result, {"A": {"code": "beforeafter"}})
+
+        result = fix_llm_xml.parse_xml(
+            xml,
+            "A",
+            text_tags=["code"],
+            strip_whitespace=False,
+            process_comments=True,
+        )
+        self.assertEqual(
+            result, {"A": {"code": "before<!--note-->after"}}
+        )
+
+    def test_fast_path_text_tag_preserves_strict_cdata_source(self):
+        """Strict CDATA source remains literal when a text tag is flattened."""
+        cases = (
+            (
+                '<A><code><![CDATA[a &amp; b]]><inner/></code></A>',
+                '<![CDATA[a &amp; b]]><inner/>',
+            ),
+            (
+                '<A><code><![CDATA[]]><inner/></code></A>',
+                '<![CDATA[]]><inner/>',
+            ),
+        )
+
+        for xml, expected in cases:
+            with self.subTest(xml=xml):
+                result = fix_llm_xml.parse_xml(
+                    xml, "A", text_tags=["code"], strip_whitespace=False
+                )
+                self.assertEqual(
+                    fix_llm_xml.get_xml_tag_text(result["A"]["code"]),
+                    expected,
+                )
+
+    def test_fast_path_text_tag_uses_utf8_source_range(self):
+        """Text-tag source extraction handles multibyte UTF-8 offsets."""
+        xml = "<A><code>前<inner>后</inner>尾</code></A>"
+        result = fix_llm_xml.parse_xml(
+            xml, "A", text_tags=["code"], strip_whitespace=False
+        )
+        self.assertEqual(
+            fix_llm_xml.get_xml_tag_text(result["A"]["code"]),
+            "前<inner>后</inner>尾",
+        )
+
+    def test_repair_path_entity_not_double_decoded(self):
+        """The repair path decodes a legal entity exactly once."""
+        xml = "<A><code>&amp;gt;</A>"
+        result = fix_llm_xml.parse_xml(xml, "A", text_tags=["code"])
+        self.assertEqual(result, {"A": {"code": "&gt;"}})
 
 
 class TestGetXmlTagText(unittest.TestCase):
@@ -411,6 +471,37 @@ class TestGetXmlTagText(unittest.TestCase):
         self.assertEqual(fix_llm_xml.get_xml_tag_text(123), "")
         self.assertEqual(fix_llm_xml.get_xml_tag_text(True), "")
         self.assertEqual(fix_llm_xml.get_xml_tag_text({"key": "val"}), "")
+
+
+class TestRepairTreeModel(unittest.TestCase):
+    """Explicit repair-tree items retain their serialization semantics."""
+
+    def test_self_closing_tag_is_modeled_and_serialized(self):
+        """A self-closing tag is explicit repair-tree content."""
+        tree = fix_llm_xml._build_repair_tree(
+            '<root><item id="1"/></root>'
+        )
+        root = tree.content[0]
+        item = root.content[0]
+
+        self.assertIsInstance(root, fix_llm_xml.RepairNode)
+        self.assertIsInstance(item, fix_llm_xml.SelfClosingTag)
+        self.assertEqual(item.name, "item")
+        self.assertEqual(item.attrs, {"id": "1"})
+        self.assertEqual(
+            fix_llm_xml._serialize_repair_tree(tree),
+            '<root><item id="1"/></root>',
+        )
+
+    def test_repair_path_converts_self_closing_tag_to_element(self):
+        """A repair-path self-closing tag becomes an empty dictionary element."""
+        result = fix_llm_xml.parse_xml(
+            '<root><item id="1"/><broken></root>', "root"
+        )
+        self.assertEqual(
+            result,
+            {"root": {"item": {"@id": "1"}, "broken": None}},
+        )
 
 
 class TestFixXmlBasicStructure(unittest.TestCase):

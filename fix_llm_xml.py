@@ -7,9 +7,13 @@ handles these edge cases while preserving content integrity, designed specifical
 LLM output scenarios.
 """
 import re
+import enum
+from typing import (
+    Any, Dict, List, Optional,
+    Set, Union, NamedTuple,
+)
 from bisect import bisect_right
-from typing import Optional, Dict, List, Iterable, Tuple, Any, Set, NamedTuple
-
+from collections.abc import Collection, Iterable
 from xml.parsers import expat
 
 VERSION = '1.4'
@@ -89,6 +93,22 @@ def _is_valid_tag_name(name: str) -> bool:
 # ------------------------------
 # Data Structures
 # ------------------------------
+class RepairMode(enum.Enum):
+    """Content handling mode of a node in the repair tree."""
+
+    STRUCTURE = 'structure'
+    TEXT = 'text'
+    CDATA = 'cdata'
+
+
+class RepairTextKind(enum.Enum):
+    """Serialization and normalization semantics of repaired text."""
+
+    SOURCE = 'source'
+    LITERAL = 'literal'
+    CDATA = 'cdata'
+
+
 class Token(NamedTuple):
     kind: str
     name: Optional[str]
@@ -96,49 +116,129 @@ class Token(NamedTuple):
     end: int
 
 
-class TextSegment:
-    __slots__ = ('text', 'is_cdata', 'raw', 'preserve_entities', 'decoded')
+class ParsedTag(NamedTuple):
+    """A parsed tag candidate together with its source span."""
+    kind: str
+    name: Optional[str]
+    full: str
+    start: int
+    end: int
 
-    def __init__(self, text: str, is_cdata: bool = False, raw: bool = False,
-                 preserve_entities: bool = True, decoded: bool = False):
+
+class TokenScanResult(NamedTuple):
+    """One-pass token scanning result used by the repair tree builder."""
+    tokens: List[Token]
+    closes_of: Dict[str, List[int]]
+    parsed_tags: Dict[int, ParsedTag]
+
+
+class CdataOpen(NamedTuple):
+    """A matched CDATA-like opening prefix and its end position."""
+    prefix: str
+    end: int
+
+
+class Comment(NamedTuple):
+    """A normalized XML comment body without its opening or closing marker."""
+    body: str
+
+
+class RepairText:
+    """Text retained by the repair path together with its explicit semantics."""
+    __slots__ = ('text', 'kind')
+
+    def __init__(
+        self,
+        text: str,
+        kind: RepairTextKind = RepairTextKind.SOURCE,
+    ) -> None:
         self.text = text
-        self.is_cdata = is_cdata
-        self.raw = raw
-        self.preserve_entities = preserve_entities
-        # Whether the text already went through entity decoding (expat fast
-        # path); the repair path keeps the raw input and decodes on demand.
-        self.decoded = decoded
+        self.kind = kind
 
 
-class Node:
-    __slots__ = (
-        'name', 'start_tag', 'attrs', 'parent', 'children',
-        'is_text_tag', 'cdata_start', 'cdata_open_prefix',
-        'content_pos', 'in_cdata', 'segments',
-        'explicit_close', 'auto_closed',
-        'attrs_decoded', 'content_start', 'content_end',
-    )
+class SelfClosingTag(NamedTuple):
+    """A standardized self-closing tag found in structural content."""
+    name: str
+    attrs: Dict[str, str]
 
-    def __init__(self, name: str, start_tag: str, parent: Optional['Node'] = None,
-                 attrs: Optional[Dict[str, str]] = None):
+
+class RepairNode:
+    """A node produced by the fault-tolerant repair scanner."""
+    __slots__ = ('name', 'attrs', 'parent', 'content', 'mode')
+
+    def __init__(
+        self,
+        name: str,
+        attrs: Optional[Dict[str, str]] = None,
+        parent: Optional['RepairNode'] = None,
+        mode: RepairMode = RepairMode.STRUCTURE,
+    ) -> None:
         self.name = name
-        # Fixed, well-formed start tag string rebuilt from name + standardized attrs
-        self.start_tag = start_tag
         self.attrs: Dict[str, str] = attrs if attrs is not None else {}
         self.parent = parent
-        self.children: List[Any] = []
-        self.is_text_tag = False
-        self.cdata_start = False
-        self.cdata_open_prefix = ''
-        self.content_pos = 0
-        self.in_cdata = False
-        self.segments: List[TextSegment] = []
-        self.explicit_close = False
-        self.auto_closed = False
-        # Entity-decoding marker for attribute values (True on the expat
-        # fast path) and byte offsets of the element content in the utf-8
-        # encoded source, used for text_tag substring extraction.
-        self.attrs_decoded = False
+        self.content: List['_RepairContent'] = []
+        self.mode = mode
+
+
+class RepairFrame(NamedTuple):
+    """Scanner-only state for one open repair node."""
+    node: RepairNode
+    content_pos: int
+
+
+class Text:
+    """Text whose path-specific semantics have already been resolved."""
+    __slots__ = ('text',)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+class Element:
+    """An element in the path-independent semantic tree."""
+    __slots__ = ('name', 'attrs', 'content')
+
+    def __init__(
+        self,
+        name: str,
+        attrs: Optional[Dict[str, str]] = None,
+        content: Optional[List['_SemanticContent']] = None,
+    ) -> None:
+        self.name = name
+        self.attrs: Dict[str, str] = attrs if attrs is not None else {}
+        self.content: List['_SemanticContent'] = (
+            content if content is not None else []
+        )
+
+
+_RepairContent = Union[
+    'RepairNode',
+    RepairText,
+    SelfClosingTag,
+    Comment,
+]
+_SemanticContent = Union['Element', Text, Comment]
+
+
+_ParsedContent = Union['ParsedElement', Text, Comment]
+
+
+class ParsedElement:
+    """An element produced by the strict expat parser."""
+
+    __slots__ = ('name', 'attrs', 'content', 'content_start', 'content_end')
+
+    def __init__(
+        self,
+        name: str,
+        attrs: Optional[Dict[str, str]] = None,
+        content: Optional[List[_ParsedContent]] = None,
+    ) -> None:
+        self.name = name
+        self.attrs: Dict[str, str] = attrs if attrs is not None else {}
+        self.content: List[_ParsedContent] = (
+            content if content is not None else []
+        )
         self.content_start: Optional[int] = None
         self.content_end: Optional[int] = None
 
@@ -192,44 +292,45 @@ def find_xml_document(s: str, root: str, with_tag: bool = False, cdata: bool = F
 def parse_xml(
     s: str,
     root: str,
-    text_tags: Optional[List[str]] = None,
+    text_tags: Optional[Iterable[str]] = None,
     strip_whitespace: bool = True,
     process_comments: bool = False,
-    force_list=None,
-    force_cdata=False,
+    force_list: Union[bool, Collection[str]] = False,
+    force_cdata: Union[bool, Collection[str]] = False,
     attr_prefix: str = '@',
     cdata_key: str = '#text',
     comment_key: str = '#comment',
-) -> Optional[Dict]:
+) -> Optional[Dict[str, Any]]:
     """
-    Parse LLM-generated XML string into a Python dictionary, with auto-repair for common errors.
+    Parse LLM-generated XML string into a Python dictionary, with auto-repair
+    for common errors.
 
     Well-formed input is parsed directly with expat: namespace prefixes stay
     verbatim in tag names, and entity declarations and external entities are
-    refused. Input that fails the strict parse is repaired via
-    `fix_xml_with_text_tags` and the repaired tree is converted with the same
-    dictionary semantics, so both paths decode entities exactly once. Tags
-    listed in `text_tags` never produce nested elements: their whole content
-    is flattened to literal text.
+    refused. Input that fails the strict parse is repaired through the
+    fault-tolerant repair tree and normalized before dictionary conversion, so
+    both paths decode entities exactly once. Tags listed in `text_tags` never
+    produce nested elements: their whole content is flattened to literal text.
 
     Args:
         s: Input string containing XML
         root: Name of the expected root tag
-        text_tags: List of known plain-text tags (tags that contain no child
-            tags, only text content)
+        text_tags: Iterable of known plain-text tags (tags that contain no
+            child tags, only text content)
         strip_whitespace: If True, strip leading/trailing whitespace from text
             values, default True
         process_comments: If True, include comments under `comment_key`
         force_list: Tag names (or True for all tags) that are always parsed as
             lists even if only one instance exists
-        force_cdata: True for all tags, or a list of tag names, whose text is
-            always emitted as `{cdata_key: text}` instead of a plain string
+        force_cdata: True for all tags, or a collection of tag names, whose
+            text is always emitted as `{cdata_key: text}` instead of a plain
+            string
         attr_prefix: Key prefix used for attributes
         cdata_key: Key used for text content
         comment_key: Key used for comments
 
     Returns:
-        Parsed dictionary on success, None if parsing fails even after repair attempts
+        Parsed dictionary on success, None if parsing fails even after repair
     """
     xml_str = find_xml_document(s, root, with_tag=True)
     if not xml_str:
@@ -239,14 +340,19 @@ def parse_xml(
     source = xml_str.encode('utf-8')
 
     try:
-        document = _parse_with_expat(source, process_comments=process_comments)
+        parsed = ExpatParser(
+            process_comments=process_comments
+        ).parse(source)
     except expat.ExpatError:
-        document = build_xml_tree(xml_str, text_tags_set)
+        document = _repair_tree_to_document(
+            _build_repair_tree(xml_str, text_tags_set)
+        )
+    else:
+        document = _parsed_tree_to_document(
+            parsed, text_tags_set, source
+        )
 
-    return _node_tree_to_dict(
-        document,
-        text_tags=text_tags_set,
-        source=source,
+    return DictConverter(
         strip_whitespace=strip_whitespace,
         process_comments=process_comments,
         force_list=force_list,
@@ -254,7 +360,7 @@ def parse_xml(
         attr_prefix=attr_prefix,
         cdata_key=cdata_key,
         comment_key=comment_key,
-    )
+    ).convert(document)
 
 
 def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
@@ -270,78 +376,88 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
       illegal characters in attribute names, duplicated attributes, attributes on
       closing tags
 
-    Equivalent to ``serialize_xml_tree(build_xml_tree(xml, text_tags))``.
+    Repairs the input in one fault-tolerant pass and serializes the result.
 
     Args:
         xml: Input malformed XML string
-        text_tags: List of plain text tag names (case-sensitive, supports namespaces).
+        text_tags: Iterable of plain text tag names (case-sensitive, supports namespaces).
 
     Returns:
         Valid, well-formed XML string
     """
-    return serialize_xml_tree(build_xml_tree(xml, text_tags))
+    return _serialize_repair_tree(_build_repair_tree(xml, text_tags))
 
 
-def build_xml_tree(xml: str, text_tags: Iterable[str] = ()) -> Node:
+def _build_repair_tree(
+    xml: str,
+    text_tags: Iterable[str] = (),
+) -> RepairNode:
     """
     Build a repaired XML tree from possibly malformed XML via a single
-    fault-tolerant scan (design §4-§8).
+    fault-tolerant scan.
 
-    The returned document node's children are the top-level elements.
-    Plain-text tag content is collected in the node's segments; comments and
-    self-closing tags are kept as raw text segments and serialized verbatim.
+    The returned document node's content holds the top-level items. Plain-text
+    tag content is collected in the node itself; comments and self-closing
+    tags are represented explicitly and serialized without reparsing.
 
     Args:
         xml: Input malformed XML string
-        text_tags: List of plain text tag names (case-sensitive, supports namespaces).
+        text_tags: Plain text tag names (case-sensitive, supports namespaces)
 
     Returns:
-        Document root Node of the repaired tree
+        Document root of the repaired tree
     """
     text_tags_set = set(text_tags)
 
     tokens, closes_of, parsed_tags = _scan_tokens(xml)
 
-    doc = Node('document', '', None)
-    stack = [doc]
+    doc = RepairNode('document')
+    frames = [RepairFrame(doc, 0)]
+    auto_closed: Set[RepairNode] = set()
     pos = 0
     n = len(xml)
 
     while pos < n:
-        top = stack[-1]
+        frame = frames[-1]
+        top = frame.node
 
-        # Text tag (pure text tag or CDATA start tag): its whole content is
-        # consumed by dedicated rules (design §6 / §7)
-        if top.is_text_tag:
-            if top.cdata_start:
-                new_pos = _consume_cdata_start_tag(xml, top, tokens, closes_of)
-            else:
-                new_pos = _consume_text_tag(xml, top, parsed_tags, closes_of)
-            stack.pop()
-            pos = new_pos
+        # Text and CDATA start tags consume their whole content through
+        # dedicated rules before normal structural scanning resumes.
+        if top.mode is RepairMode.TEXT:
+            pos = _consume_text_tag(
+                xml, frame, parsed_tags, closes_of, auto_closed
+            )
+            frames.pop()
+            continue
+
+        if top.mode is RepairMode.CDATA:
+            pos = _consume_cdata_start_tag(
+                xml, frame, tokens, closes_of, auto_closed
+            )
+            frames.pop()
             continue
 
         lt = xml.find('<', pos)
         if lt == -1:
             if pos < n:
-                _append_text_segment(top, xml[pos:n])
+                _append_repair_text(top, xml[pos:n])
             pos = n
             break
 
         if lt > pos:
-            _append_text_segment(top, xml[pos:lt])
+            _append_repair_text(top, xml[pos:lt])
             pos = lt
 
-        # Native legal CDATA section inside a structural node is preserved
+        # Native legal CDATA section inside a structural node is preserved.
         if xml.startswith(CDATA_START, pos):
-            pos = _consume_native_cdata(xml, top, pos, stack, tokens)
+            pos = _consume_native_cdata(xml, top, pos, frames, tokens)
             continue
 
-        # CDATA-like prefix at a content position is plain text;
-        # the narrower regex keeps legitimate tags like <cdata> intact
+        # A CDATA-like prefix at a content position is plain text; the
+        # narrower regex keeps legitimate tags such as <cdata> intact.
         prefix_match = CDATA_TEXT_PREFIX_RE.match(xml, pos)
         if prefix_match:
-            _append_text_segment(top, prefix_match.group())
+            _append_repair_text(top, prefix_match.group())
             pos = prefix_match.end()
             continue
 
@@ -349,92 +465,78 @@ def build_xml_tree(xml: str, text_tags: Iterable[str] = ()) -> Node:
         if parsed is None:
             parsed = _parse_xml_tag(xml, pos)
         if parsed is None:
-            _append_text_segment(top, '<')
+            _append_repair_text(top, '<')
             pos += 1
             continue
 
         kind, name, full, s, e = parsed
 
         if kind == 'comment':
-            _append_text_segment(top, _fix_comment(full), raw=True)
+            top.content.append(Comment(_fix_comment(full)))
             pos = e
 
         elif kind == 'self_close':
-            _, fixed_tag = _fix_start_tag(full, name, True)
-            _append_text_segment(top, fixed_tag, raw=True)
+            top.content.append(
+                SelfClosingTag(name, _fix_start_tag(full, name, True))
+            )
             pos = e
 
         elif kind == 'start':
-            # Attributes are parsed and standardized at node creation
-            fixed_attrs, fixed_tag = _fix_start_tag(full, name, False)
-            node = Node(name, fixed_tag, top, attrs=fixed_attrs)
-            top.children.append(node)
-
+            attrs = _fix_start_tag(full, name, False)
             cdata_match = _match_cdata_open(xml, e)
             if cdata_match is not None:
-                # CDATA start tag: start tag + CDATA prefix as a whole;
-                # the text_tags membership check is intentionally skipped
-                prefix, prefix_end = cdata_match
-                node.is_text_tag = True
-                node.cdata_start = True
-                node.cdata_open_prefix = prefix
-                node.content_pos = prefix_end
-                node.in_cdata = True
+                # A CDATA start tag is handled as text even when its name is
+                # not listed in text_tags.
+                _prefix, content_pos = cdata_match
+                mode = RepairMode.CDATA
             elif name in text_tags_set:
-                # Pure text tag
-                node.is_text_tag = True
-                node.cdata_start = False
-                node.content_pos = e
-                node.in_cdata = False
+                content_pos = e
+                mode = RepairMode.TEXT
+            else:
+                content_pos = e
+                mode = RepairMode.STRUCTURE
 
-            stack.append(node)
+            node = RepairNode(name, attrs, top, mode)
+            top.content.append(node)
+            frames.append(RepairFrame(node, content_pos))
             pos = e
 
         else:  # 'end'
-            handled = _handle_end_tag(stack, name, s, closes_of)
+            handled = _handle_end_tag(
+                frames, auto_closed, name, s, closes_of
+            )
             if not handled:
-                _append_text_segment(stack[-1], full)
+                _append_repair_text(frames[-1].node, full)
             pos = e
 
-    while len(stack) > 1:
-        stack.pop().auto_closed = True
+    while len(frames) > 1:
+        auto_closed.add(frames.pop().node)
 
-    _split_auto_closed_same_name(doc)
+    _split_auto_closed_same_name(doc, auto_closed)
 
     return doc
 
 
-def serialize_xml_tree(node: Node) -> str:
-    """
-    Serialize a tree built by `build_xml_tree` into a well-formed XML string.
-    """
+def _serialize_repair_tree(node: RepairNode) -> str:
+    """Serialize a repair tree into a well-formed XML string."""
     if node.name == 'document':
         return ''.join(
-            serialize_xml_tree(child) if isinstance(child, Node)
-            else _serialize_segment(child)
-            for child in node.children
+            _serialize_repair_content(item) for item in node.content
         )
 
-    parts = [node.start_tag]
+    parts = [_format_start_tag(node.name, node.attrs)]
 
-    if node.is_text_tag:
-        if node.cdata_start and not node.segments:
-            parts.append(CDATA_START + CDATA_END)
-        else:
-            for segment in node.segments:
-                parts.append(_serialize_segment(segment))
+    if node.mode is RepairMode.CDATA and not node.content:
+        parts.append(CDATA_START + CDATA_END)
     else:
-        for child in node.children:
-            if isinstance(child, Node):
-                parts.append(serialize_xml_tree(child))
-            else:
-                parts.append(_serialize_segment(child))
+        for item in node.content:
+            parts.append(_serialize_repair_content(item))
 
     parts.append(f'</{node.name}>')
     return ''.join(parts)
 
 
-def get_xml_tag_text(value, cdata_key: str = '#text', list_sep: str = '\n') -> str:
+def get_xml_tag_text(value: Any, cdata_key: str = '#text', list_sep: str = '\n') -> str:
     """
     Extract text content from parse_xml results, handling all edge value formats.
 
@@ -519,123 +621,229 @@ def _decode_text_with_cdata(s: str) -> str:
         pos = end
 
 
-def _parse_with_expat(source: bytes, process_comments: bool = False) -> Node:
+class ExpatParser:
+    """Build a parsed element tree from well-formed XML bytes with expat.
+
+    Parameter entities are never parsed, entity declarations raise an
+    expat error and external entity references are refused. Namespace
+    prefixes remain verbatim in element and attribute names.
     """
-    Parse well-formed XML bytes with expat and build a Node tree (fast path).
 
-    Security: parameter entities are never parsed, any entity declaration
-    raises (matching the former disable_entities behavior) and external
-    entity references are refused, so hostile input falls back to the repair
-    path. Namespace prefixes stay verbatim in tag and attribute names.
+    __slots__ = ('_parser', '_source', '_stack')
 
-    Character data and CDATA content become decoded TextSegment children;
-    comments become raw segments and are only recorded when process_comments
-    is enabled. Each node records the byte offsets of its content in
-    `source` for text_tag substring extraction.
-    """
-    parser = expat.ParserCreate()
-    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    def __init__(self, process_comments: bool = False) -> None:
+        self._parser = expat.ParserCreate()
+        self._parser.SetParamEntityParsing(
+            expat.XML_PARAM_ENTITY_PARSING_NEVER
+        )
+        self._source = b''
+        self._stack: List[ParsedElement] = []
 
-    doc = Node('document', '', None)
-    stack = [doc]
-    in_cdata = [False]
+        self._parser.EntityDeclHandler = self._forbid_entity
+        self._parser.ExternalEntityRefHandler = self._refuse_external_entity
+        self._parser.StartElementHandler = self._start_element
+        self._parser.EndElementHandler = self._end_element
+        self._parser.CharacterDataHandler = self._character_data
+        self._parser.StartCdataSectionHandler = self._start_cdata
+        if process_comments:
+            self._parser.CommentHandler = self._comment
 
-    def _mark_content_start():
-        parent = stack[-1]
+    def parse(self, source: bytes) -> ParsedElement:
+        """Parse one complete XML document and return its parsed tree."""
+        document = ParsedElement('document')
+        self._source = source
+        self._stack = [document]
+        self._parser.Parse(source, True)
+        return document
+
+    def _mark_content_start(self) -> None:
+        parent = self._stack[-1]
         if parent.content_start is None:
-            parent.content_start = parser.CurrentByteIndex
+            parent.content_start = self._parser.CurrentByteIndex
 
-    def _append_segment(text: str, is_cdata: bool) -> None:
-        children = stack[-1].children
-        if children:
-            last = children[-1]
-            if (
-                isinstance(last, TextSegment)
-                and not last.raw
-                and last.is_cdata == is_cdata
-            ):
-                last.text += text
-                return
-        children.append(TextSegment(text, is_cdata=is_cdata, decoded=True))
+    def _append_text(self, text: str) -> None:
+        content = self._stack[-1].content
+        if content and isinstance(content[-1], Text):
+            content[-1].text += text
+            return
+        content.append(Text(text))
 
-    def _forbid_entity(*_args):
+    @staticmethod
+    def _forbid_entity(*_args: Any) -> None:
         raise expat.ExpatError('entity declarations are disabled')
 
-    def _refuse_external_entity(*_args, **_kwargs):
+    @staticmethod
+    def _refuse_external_entity(
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> int:
         return 0
 
-    def _start_element(name, attrs):
-        _mark_content_start()
-        node = Node(name, '', stack[-1], attrs=dict(attrs) if attrs else None)
-        node.attrs_decoded = True
-        stack[-1].children.append(node)
-        stack.append(node)
+    def _start_element(
+        self,
+        name: str,
+        attrs: Dict[str, str],
+    ) -> None:
+        self._mark_content_start()
+        node = ParsedElement(name, dict(attrs) if attrs else None)
+        self._stack[-1].content.append(node)
+        self._stack.append(node)
 
-    def _end_element(_name):
-        node = stack.pop()
-        node.content_end = parser.CurrentByteIndex
+    def _end_element(self, _name: str) -> None:
+        node = self._stack.pop()
+        node.content_end = self._parser.CurrentByteIndex
         if node.content_start is None:
             node.content_start = node.content_end
 
-    def _char_data(data):
-        _mark_content_start()
-        _append_segment(data, in_cdata[0])
+    def _character_data(self, data: str) -> None:
+        self._mark_content_start()
+        self._append_text(data)
 
-    def _start_cdata():
-        parent = stack[-1]
+    def _start_cdata(self) -> None:
+        parent = self._stack[-1]
         if parent.content_start is None:
-            idx = parser.CurrentByteIndex
-            # the byte index reported at the section start can point after
-            # the '<![CDATA[' marker; step back over the marker so the raw
-            # substring of a text tag keeps it
-            marker = '<![CDATA[' if isinstance(source, str) else b'<![CDATA['
-            start = idx - len(marker)
-            if start >= 0 and source[start:idx] == marker:
-                idx = start
-            parent.content_start = idx
-        in_cdata[0] = True
+            index = self._parser.CurrentByteIndex
+            marker = b'<![CDATA['
+            start = index - len(marker)
+            if start >= 0 and self._source[start:index] == marker:
+                index = start
+            parent.content_start = index
 
-    def _end_cdata():
-        in_cdata[0] = False
-
-    def _comment(data):
-        _mark_content_start()
-        stack[-1].children.append(
-            TextSegment(f'<!--{data}-->', raw=True, decoded=True)
-        )
-
-    parser.EntityDeclHandler = _forbid_entity
-    parser.ExternalEntityRefHandler = _refuse_external_entity
-    parser.StartElementHandler = _start_element
-    parser.EndElementHandler = _end_element
-    parser.CharacterDataHandler = _char_data
-    parser.StartCdataSectionHandler = _start_cdata
-    parser.EndCdataSectionHandler = _end_cdata
-    if process_comments:
-        parser.CommentHandler = _comment
-
-    parser.Parse(source, True)
-    return doc
+    def _comment(self, data: str) -> None:
+        self._mark_content_start()
+        self._stack[-1].content.append(Comment(data))
 
 
-def _node_tree_to_dict(
-    document: Node,
+def _parsed_tree_to_document(
+    document: ParsedElement,
     text_tags: Set[str],
     source: bytes,
-    strip_whitespace: bool = True,
-    process_comments: bool = False,
-    force_list=None,
-    force_cdata=False,
-    attr_prefix: str = '@',
-    cdata_key: str = '#text',
-    comment_key: str = '#comment',
-) -> Optional[Dict]:
-    """
-    Convert a Node tree (expat fast path or repair path) into a dictionary
-    with xmltodict-compatible semantics; both paths decode entities exactly
-    once, driven by the decoded / attrs_decoded markers.
-    """
-    def _should_force(option, key: str) -> bool:
+) -> Element:
+    """Normalize the expat tree into the path-independent semantic tree."""
+    content: List[_SemanticContent] = []
+
+    for item in document.content:
+        if isinstance(item, ParsedElement):
+            content.append(
+                _parsed_element_to_document(item, text_tags, source)
+            )
+        elif isinstance(item, Comment):
+            content.append(Comment(item.body))
+        else:
+            content.append(Text(item.text))
+
+    return Element(document.name, dict(document.attrs), content)
+
+
+def _parsed_element_to_document(
+    node: ParsedElement,
+    text_tags: Set[str],
+    source: bytes,
+) -> Element:
+    """Normalize one parsed element, preserving text-tag source semantics."""
+    start = node.content_start
+    end = node.content_end
+
+    if (
+        node.name in text_tags
+        and start is not None
+        and end is not None
+        and any(
+            isinstance(item, (ParsedElement, Comment))
+            for item in node.content
+        )
+    ):
+        raw = source[start:end].decode('utf-8')
+        return Element(
+            node.name,
+            dict(node.attrs),
+            [Text(_decode_text_with_cdata(raw))],
+        )
+
+    content: List[_SemanticContent] = []
+    for item in node.content:
+        if isinstance(item, ParsedElement):
+            content.append(
+                _parsed_element_to_document(item, text_tags, source)
+            )
+        elif isinstance(item, Comment):
+            content.append(Comment(item.body))
+        else:
+            content.append(Text(item.text))
+
+    return Element(node.name, dict(node.attrs), content)
+
+
+def _repair_tree_to_document(node: RepairNode) -> Element:
+    """Normalize a repair tree into the path-independent semantic tree."""
+    attrs = {
+        key: _decode_entities(value)
+        for key, value in node.attrs.items()
+    }
+    content: List[_SemanticContent] = []
+
+    for item in node.content:
+        if isinstance(item, RepairNode):
+            content.append(_repair_tree_to_document(item))
+        elif isinstance(item, RepairText):
+            text = (
+                _decode_entities(item.text)
+                if item.kind is RepairTextKind.SOURCE
+                else item.text
+            )
+            content.append(Text(text))
+        elif isinstance(item, SelfClosingTag):
+            content.append(Element(
+                item.name,
+                {
+                    key: _decode_entities(value)
+                    for key, value in item.attrs.items()
+                },
+            ))
+        else:
+            content.append(Comment(item.body))
+
+    return Element(node.name, attrs, content)
+
+
+class DictConverter:
+    """Convert a normalized semantic tree into the public dictionary form."""
+
+    def __init__(
+        self,
+        strip_whitespace: bool,
+        process_comments: bool,
+        force_list: Union[bool, Collection[str]],
+        force_cdata: Union[bool, Collection[str]],
+        attr_prefix: str,
+        cdata_key: str,
+        comment_key: str,
+    ) -> None:
+        self.strip_whitespace = strip_whitespace
+        self.process_comments = process_comments
+        self.force_list = force_list
+        self.force_cdata = force_cdata
+        self.attr_prefix = attr_prefix
+        self.cdata_key = cdata_key
+        self.comment_key = comment_key
+
+    def convert(self, document: Element) -> Optional[Dict[str, Any]]:
+        """Convert a document containing exactly one top-level element."""
+        elements = [
+            item for item in document.content
+            if isinstance(item, Element)
+        ]
+        if len(elements) != 1:
+            return None
+        return self._push(
+            None, elements[0].name, self._convert(elements[0])
+        )
+
+    @staticmethod
+    def _should_force(
+        option: Union[bool, Collection[str]],
+        key: str,
+    ) -> bool:
         if not option:
             return False
         if isinstance(option, bool):
@@ -645,7 +853,12 @@ def _node_tree_to_dict(
         except TypeError:
             return False
 
-    def _push(item, key: str, data):
+    def _push(
+        self,
+        item: Optional[Dict[str, Any]],
+        key: str,
+        data: Any,
+    ) -> Dict[str, Any]:
         if item is None:
             item = {}
         if key in item:
@@ -654,112 +867,57 @@ def _node_tree_to_dict(
                 value.append(data)
             else:
                 item[key] = [value, data]
-        elif _should_force(force_list, key):
+        elif self._should_force(self.force_list, key):
             item[key] = [data]
         else:
             item[key] = data
         return item
 
-    def _segment_text(segment: TextSegment) -> str:
-        # CDATA content and literal-mode segments (embedded CDATA absorbed by
-        # the repair path) are verbatim; undecoded repair-path text is decoded
-        # here for the first and only time.
-        if segment.is_cdata or segment.decoded or not segment.preserve_entities:
-            return segment.text
-        return _decode_entities(segment.text)
-
-    def _attrs_item(node: Node):
+    def _attrs_item(self, node: Element) -> Optional[Dict[str, str]]:
         if not node.attrs:
             return None
-        item = {}
-        for key, value in node.attrs.items():
-            if not node.attrs_decoded:
-                value = _decode_entities(value)
-            item[attr_prefix + key] = value
-        return item
+        return {
+            self.attr_prefix + key: value
+            for key, value in node.attrs.items()
+        }
 
-    def _finalize(name: str, item, data: Optional[str]):
-        if strip_whitespace and data:
+    def _finalize(
+        self,
+        name: str,
+        item: Optional[Dict[str, Any]],
+        data: Optional[str],
+    ) -> Any:
+        if self.strip_whitespace and data:
             data = data.strip() or None
-        if data and item is None and _should_force(force_cdata, name):
+        if data and item is None and self._should_force(self.force_cdata, name):
             item = {}
         if item is not None:
             if data:
-                item = _push(item, cdata_key, data)
+                item = self._push(item, self.cdata_key, data)
             return item
         return data
 
-    def _has_markup_children(node: Node) -> bool:
-        return any(
-            isinstance(child, Node)
-            or (isinstance(child, TextSegment) and child.raw)
-            for child in node.children
-        )
+    def _convert(self, node: Element) -> Any:
+        item = self._attrs_item(node)
+        parts: List[str] = []
 
-    def _convert(node: Node):
-        if node.is_text_tag:
-            # Repair-path text tag: its content was collected into segments
-            item = _attrs_item(node)
-            data = ''.join(_segment_text(s) for s in node.segments) or None
-        elif (
-            node.name in text_tags
-            and node.content_start is not None
-            and _has_markup_children(node)
-        ):
-            # Fast-path text tag holding child markup: take the original
-            # content substring, keep CDATA sections verbatim and decode
-            # everything else once
-            item = _attrs_item(node)
-            raw = source[node.content_start:node.content_end].decode('utf-8')
-            data = _decode_text_with_cdata(raw) or None
-        else:
-            item = _attrs_item(node)
-            parts = []
-            for child in node.children:
-                if isinstance(child, Node):
-                    item = _push(item, child.name, _convert(child))
-                elif child.raw:
-                    if child.text.startswith('<!--'):
-                        if process_comments:
-                            body = child.text[4:]
-                            if body.endswith('-->'):
-                                body = body[:-3]
-                            if strip_whitespace:
-                                body = body.strip()
-                            item = _push(item, comment_key, body)
-                    else:
-                        # Self-closing tag kept as raw text by the repair path
-                        parsed = _parse_xml_tag(child.text, 0)
-                        if parsed is not None:
-                            kind, name, full, _s, _e = parsed
-                            leaf_attrs, _tag = _fix_start_tag(
-                                full, name, kind == 'self_close'
-                            )
-                            leaf = None
-                            if leaf_attrs:
-                                leaf = {
-                                    attr_prefix + k: _decode_entities(v)
-                                    for k, v in leaf_attrs.items()
-                                }
-                            item = _push(item, name, leaf)
-                else:
-                    parts.append(_segment_text(child))
-            data = ''.join(parts) or None
-        return _finalize(node.name, item, data)
+        for child in node.content:
+            if isinstance(child, Element):
+                item = self._push(item, child.name, self._convert(child))
+            elif isinstance(child, Comment):
+                if self.process_comments:
+                    body = child.body
+                    if self.strip_whitespace:
+                        body = body.strip()
+                    item = self._push(item, self.comment_key, body)
+            else:
+                parts.append(child.text)
 
-    elements = [child for child in document.children if isinstance(child, Node)]
-    if len(elements) != 1:
-        return None
-    return _push(None, elements[0].name, _convert(elements[0]))
+        data = ''.join(parts) or None
+        return self._finalize(node.name, item, data)
 
 
-def _scan_tokens(
-    xml: str
-) -> Tuple[
-    List[Token],
-    Dict[str, List[int]],
-    Dict[int, Tuple[str, Optional[str], str, int, int]]
-]:
+def _scan_tokens(xml: str) -> TokenScanResult:
     """
     Scan the input once, producing:
 
@@ -771,7 +929,7 @@ def _scan_tokens(
     """
     tokens: List[Token] = []
     closes_of: Dict[str, List[int]] = {}
-    parsed_tags: Dict[int, Tuple[str, Optional[str], str, int, int]] = {}
+    parsed_tags: Dict[int, ParsedTag] = {}
 
     pos = 0
     n = len(xml)
@@ -805,7 +963,7 @@ def _scan_tokens(
 
         pos = e
 
-    return tokens, closes_of, parsed_tags
+    return TokenScanResult(tokens, closes_of, parsed_tags)
 
 
 def _next_token_index(tokens: List[Token], pos: int) -> int:
@@ -836,9 +994,9 @@ def _next_close_after_pos(
 
 
 def _can_close_later(
-    node: Node,
+    node: RepairNode,
     pos: int,
-    closes_of: Dict[str, List[int]]
+    closes_of: Dict[str, List[int]],
 ) -> bool:
     next_own = _next_close_after_pos(closes_of, node.name, pos)
     if next_own is None:
@@ -855,7 +1013,7 @@ def _can_close_later(
     return next_ancestor is None or next_own < next_ancestor
 
 
-def _is_ancestor_name(node: Node, name: str) -> bool:
+def _is_ancestor_name(node: RepairNode, name: str) -> bool:
     parent = node.parent
     while parent is not None and parent.name != 'document':
         if parent.name == name:
@@ -865,13 +1023,14 @@ def _is_ancestor_name(node: Node, name: str) -> bool:
 
 
 def _handle_end_tag(
-    stack: List[Node],
+    stack: List[RepairFrame],
+    auto_closed: Set[RepairNode],
     name: str,
     pos: int,
-    closes_of: Dict[str, List[int]]
+    closes_of: Dict[str, List[int]],
 ) -> bool:
     """
-    Process an unmatched/end tag.
+    Process an unmatched or structurally significant end tag.
 
     Returns:
         True if this closing tag was consumed as an explicit close,
@@ -881,7 +1040,7 @@ def _handle_end_tag(
     """
     match_idx = None
     for idx in range(len(stack) - 1, 0, -1):
-        if stack[idx].name == name:
+        if stack[idx].node.name == name:
             match_idx = idx
             break
 
@@ -895,86 +1054,76 @@ def _handle_end_tag(
                 is_abnormal_root_close = True
 
     if match_idx is not None:
-        # Nodes above the matched one are implicitly closed
+        # Nodes above the matched one are implicitly closed.
         while len(stack) - 1 > match_idx:
-            stack.pop().auto_closed = True
-        node = stack.pop()
-        node.explicit_close = True
+            auto_closed.add(stack.pop().node)
+        stack.pop()
         return True
 
     if is_abnormal_root_close:
-        # 异常根关闭：可以弹出已经无法在上级关闭前正常关闭的节点，
-        # 但绝不在这里关闭根节点。如果已经回到根层级，则把该关闭标签
-        # 当作文本保留，便于序列化时转义为 &lt;/root&gt;。
+        # An early root close may release descendants that can no longer close
+        # normally, but it must never close the root itself. At root level the
+        # tag is retained as text so serialization escapes it.
         while len(stack) > 2:
-            top = stack[-1]
+            top = stack[-1].node
             if _can_close_later(top, pos, closes_of):
                 return True
-            top.auto_closed = True
-            stack.pop()
+            auto_closed.add(stack.pop().node)
         return False
 
     if len(stack) <= 2:
         return False
 
-    # Unmatched closing tag: pop tops that can no longer be
-    # closed by their own closing tag before any ancestor close; stop
-    # conservatively at the root node
+    # Unmatched closing tag: pop tops that can no longer be closed by their
+    # own closing tag before any ancestor close; stop conservatively at root.
     while len(stack) > 2:
-        top = stack[-1]
+        top = stack[-1].node
         if _can_close_later(top, pos, closes_of):
             break
-        top.auto_closed = True
-        stack.pop()
+        auto_closed.add(stack.pop().node)
 
     return True
 
-def _match_cdata_open(xml: str, pos: int) -> Optional[Tuple[str, int]]:
+
+def _match_cdata_open(xml: str, pos: int) -> Optional[CdataOpen]:
     match = CDATA_PREFIX_RE.match(xml, pos)
     if match:
-        return match.group(), match.end()
+        return CdataOpen(match.group(), match.end())
     return None
 
 
 def _consume_text_tag(
     xml: str,
-    node: Node,
-    parsed_tags: Dict[int, Tuple[str, Optional[str], str, int, int]],
-    closes_of: Dict[str, List[int]]
+    frame: RepairFrame,
+    parsed_tags: Dict[int, ParsedTag],
+    closes_of: Dict[str, List[int]],
+    auto_closed: Set[RepairNode],
 ) -> int:
     """
-    Consume the content of a pure text tag (name in text_tags and no CDATA
-    opening prefix after its start tag).
+    Consume the content of a pure text tag.
 
-    Content stays in plain-text mode the whole time: any CDATA-like marker is
-    kept as ordinary text and entity-escaped on serialization. An embedded
-    CDATA section with the strict `<![CDATA[` head that closes with the
-    standard CDATA end before this tag's own closing tag is consumed as one
-    text chunk, so tag-like text inside it (including same-name/ancestor tag
-    text) can never trigger the implicit-close boundary rules below; variant
-    CDATA-like heads never form such a chunk. Entity-looking text inside an
-    absorbed section is literal: its `&` is escaped during serialization
-    rather than preserved as an existing XML entity.
+    Content stays in plain-text mode throughout: CDATA-like markers and tag
+    candidates are retained as source text. A strict CDATA section that ends
+    before this tag's own closing tag is retained as one literal chunk, so
+    tag-like text inside it cannot trigger the boundary rules below.
     """
+    node = frame.node
     tname = node.name
     n = len(xml)
-    pos = node.content_pos
+    pos = frame.content_pos
 
     while pos < n:
         lt = xml.find('<', pos)
         if lt == -1:
-            _append_text_segment(node, xml[pos:n])
-            node.auto_closed = True
+            _append_repair_text(node, xml[pos:n])
+            auto_closed.add(node)
             return n
 
         if lt > pos:
-            _append_text_segment(node, xml[pos:lt])
+            _append_repair_text(node, xml[pos:lt])
 
-        # An embedded section is absorbed as a single text chunk only for
-        # the strict `<![CDATA[` head with a standard CDATA end that appears
-        # before this text tag's own closing tag, so tag-like text inside it
-        # is kept as plain text and can never hit the implicit-close boundary
-        # rules below.
+        # Only the strict CDATA head can form an absorbed literal section,
+        # and only when its standard end precedes this tag's own close.
         if xml.startswith(CDATA_START, lt):
             content_start = lt + len(CDATA_START)
             section_end = xml.find(CDATA_END, content_start)
@@ -985,28 +1134,20 @@ def _consume_text_tag(
                 section_end != -1
                 and (next_own_close is None or section_end < next_own_close)
             ):
-                # Embedded CDATA section closes before this text tag's own
-                # closing tag: absorb the whole `...]]>` section as a single
-                # text chunk, so tag-like text inside it (e.g. a literal
-                # `<action ...>` within `<replace><![CDATA[...]]></replace>`)
-                # is kept as plain text and cannot hit the same-name-start
-                # implicit-close rule below.
                 section_end += len(CDATA_END)
-                _append_text_segment(
+                _append_repair_text(
                     node,
                     xml[lt:section_end],
-                    preserve_entities=False,
+                    RepairTextKind.LITERAL,
                 )
                 pos = section_end
                 continue
 
-        # Any other CDATA-like opening marker (variant heads, or a strict
-        # head whose end is missing or lies beyond the own closing tag) is
-        # plain text: absorb only the prefix and continue scanning token by
-        # token.
+        # Variant heads, or a strict head whose end is unavailable before the
+        # own close, remain source text and scanning continues token by token.
         prefix_match = CDATA_TEXT_PREFIX_RE.match(xml, lt)
         if prefix_match:
-            _append_text_segment(node, prefix_match.group())
+            _append_repair_text(node, prefix_match.group())
             pos = prefix_match.end()
             continue
 
@@ -1014,158 +1155,152 @@ def _consume_text_tag(
         if parsed is None:
             parsed = _parse_xml_tag(xml, lt)
         if parsed is None:
-            _append_text_segment(node, '<')
+            _append_repair_text(node, '<')
             pos = lt + 1
             continue
 
-        kind, name, full, s, e = parsed
+        kind, name, full, _s, e = parsed
 
         if kind == 'end':
             if name == tname:
-                node.explicit_close = True
                 return e
             if _is_ancestor_name(node, name):
-                node.auto_closed = True
+                auto_closed.add(node)
                 return lt
             if _can_close_later(node, lt, closes_of):
-                _append_text_segment(node, full)
+                _append_repair_text(node, full)
                 pos = e
                 continue
-            node.auto_closed = True
+            auto_closed.add(node)
             return lt
 
         if kind == 'start':
             if name == tname:
-                # Same-name start tag: this text tag was left unclosed
-                node.auto_closed = True
+                # A same-name start tag means this text tag was left unclosed.
+                auto_closed.add(node)
                 return lt
             if _is_ancestor_name(node, name):
-                node.auto_closed = True
+                auto_closed.add(node)
                 return lt
             if _can_close_later(node, lt, closes_of):
-                _append_text_segment(node, full)
+                _append_repair_text(node, full)
                 pos = e
                 continue
-            node.auto_closed = True
+            auto_closed.add(node)
             return lt
 
-        # Comment / self-closing token
+        # Comment or self-closing token.
         if _can_close_later(node, lt, closes_of):
-            _append_text_segment(node, full)
+            _append_repair_text(node, full)
             pos = e
             continue
 
-        node.auto_closed = True
+        auto_closed.add(node)
         return lt
 
-    node.auto_closed = True
+    auto_closed.add(node)
     return n
 
 
 def _consume_native_cdata(
     xml: str,
-    node: Node,
+    node: RepairNode,
     pos: int,
-    stack: List[Node],
+    stack: List[RepairFrame],
     tokens: List[Token],
 ) -> int:
     """
     Consume a native legal CDATA section found in structural content.
 
-    The whole `<![CDATA[...]]>` segment is preserved as-is. If no `]]>` can be found,
-    the closing tag of a node currently on the stack is searched,
-    trailing suspected CDATA-end residue is removed and the segment is closed properly.
+    The section content is preserved as CDATA text. If no standard CDATA end
+    can be found, the closing tag of a node currently on the stack is used,
+    trailing suspected CDATA-end residue is removed and the section is closed.
     """
     n = len(xml)
     content_start = pos + len(CDATA_START)
 
     end = xml.find(CDATA_END, content_start)
     if end != -1:
-        _append_text_segment(node, xml[content_start:end], is_cdata=True)
+        _append_repair_text(
+            node, xml[content_start:end], RepairTextKind.CDATA
+        )
         return end + len(CDATA_END)
 
-    stack_names = {item.name for item in stack}
+    stack_names = {frame.node.name for frame in stack}
     ti = _next_token_index(tokens, content_start)
     while ti < len(tokens):
-        kind, name, s, e = tokens[ti]
+        kind, name, s, _e = tokens[ti]
         if kind == 'end' and name in stack_names:
             raw = _strip_trailing_cdata_ends(xml[content_start:s])
-            _append_text_segment(node, raw, is_cdata=True)
+            _append_repair_text(node, raw, RepairTextKind.CDATA)
             return s
         ti += 1
 
     raw = _strip_trailing_cdata_ends(xml[content_start:n])
-    _append_text_segment(node, raw, is_cdata=True)
+    _append_repair_text(node, raw, RepairTextKind.CDATA)
     return n
 
 
 def _consume_cdata_start_tag(
     xml: str,
-    node: Node,
+    frame: RepairFrame,
     tokens: List[Token],
-    closes_of: Dict[str, List[int]]
+    closes_of: Dict[str, List[int]],
+    auto_closed: Set[RepairNode],
 ) -> int:
     """
-    Consume the content of a CDATA start tag (start tag followed by a compatible
-    CDATA opening prefix).
+    Consume the content of a CDATA start tag.
 
     Closing priority:
-    1. exact combo `]]></name>`
-    2. suspected CDATA-end residue before `</name>`
-    3. normal text-tag closing rules
-    4. boundary/EOF fallback
+    1. exact CDATA end plus close-tag combination;
+    2. suspected CDATA-end residue before the close tag;
+    3. normal text-tag closing rules;
+    4. boundary or end-of-input fallback.
     """
+    node = frame.node
     tname = node.name
     n = len(xml)
-    pos = node.content_pos
+    pos = frame.content_pos
     close_tag = f'</{tname}>'
     combo = CDATA_END + close_tag
 
-    # Priority 1: exact combo close anywhere in the remaining content.
-    # CDATA may legally contain same-name/ancestor tags, so this must win.
+    # CDATA may legally contain same-name and ancestor tags, so an exact
+    # combination close must take priority over every boundary rule.
     combo_pos = xml.find(combo, pos)
     if combo_pos != -1:
-        _append_text_segment(node, xml[pos:combo_pos], is_cdata=True)
-        node.explicit_close = True
-        node.auto_closed = False
+        _append_repair_text(
+            node, xml[pos:combo_pos], RepairTextKind.CDATA
+        )
         return combo_pos + len(combo)
 
-    # Priority 2: suspected CDATA-end residue immediately before a normal close.
+    # A suspected CDATA-end residue immediately before a normal close is
+    # normalized without consuming any later close candidate.
     search_pos = pos
     while True:
         close_pos = xml.find(close_tag, search_pos)
         if close_pos == -1:
             break
 
-        # In-place region search: with endpos=close_pos the trailing '$'
-        # anchor matches there, exactly like searching the slice
-        # xml[pos:close_pos]; match.start() is the absolute position where
-        # the CDATA-end residue starts.
         match = TRAILING_CDATA_END_RE.search(xml, pos, close_pos)
         if match:
-            _append_text_segment(
+            _append_repair_text(
                 node,
                 xml[pos:match.start()],
-                is_cdata=True,
+                RepairTextKind.CDATA,
             )
-            node.explicit_close = True
-            node.auto_closed = False
             return close_pos + len(close_tag)
 
         search_pos = close_pos + len(close_tag)
 
-    # Priority 3/4: fallback to text-tag rules and boundary signals.
     ti = _next_token_index(tokens, pos)
     content_end = n
     close_end = n
     explicit = False
 
-    # Tokens are sorted and non-overlapping, so after the initial lookup the
-    # cursor simply advances by one index per iteration.
+    # Tokens are sorted and non-overlapping, so the cursor advances by one.
     while ti < len(tokens):
         kind, name, s, e = tokens[ti]
 
-        # Normal own closing tag.
         if kind == 'end' and name == tname:
             content_end = s
             close_end = e
@@ -1195,96 +1330,96 @@ def _consume_cdata_start_tag(
         if boundary:
             content_end = s
             close_end = s
-            explicit = False
             break
 
         ti += 1
 
     raw = _strip_trailing_cdata_ends(xml[pos:content_end])
-    _append_text_segment(node, raw, is_cdata=True)
+    _append_repair_text(node, raw, RepairTextKind.CDATA)
 
-    node.explicit_close = explicit
-    node.auto_closed = not explicit
+    if not explicit:
+        auto_closed.add(node)
 
     return close_end if explicit else content_end
 
 
-def _append_text_segment(
-    node: Node,
+def _append_repair_text(
+    node: RepairNode,
     text: str,
-    is_cdata: bool = False,
-    raw: bool = False,
-    preserve_entities: bool = True
+    kind: RepairTextKind = RepairTextKind.SOURCE,
 ) -> None:
-    if not text and not is_cdata:
+    """Append repaired text, merging adjacent text with identical semantics."""
+    if not text and kind is not RepairTextKind.CDATA:
         return
 
-    segments = node.segments if node.is_text_tag else node.children
-
-    if segments:
-        last = segments[-1]
-        if (
-            isinstance(last, TextSegment)
-            and last.is_cdata == is_cdata
-            and last.raw == raw
-            and last.preserve_entities == preserve_entities
-        ):
+    if node.content:
+        last = node.content[-1]
+        if isinstance(last, RepairText) and last.kind is kind:
             last.text += text
             return
 
-    segment = TextSegment(text, is_cdata=is_cdata, raw=raw, preserve_entities=preserve_entities)
-    if node.is_text_tag:
-        node.segments.append(segment)
-    else:
-        node.children.append(segment)
+    node.content.append(RepairText(text, kind))
 
 
-def _split_auto_closed_same_name(node: Node) -> None:
-    for child in list(node.children):
-        if isinstance(child, Node):
-            _split_auto_closed_same_name(child)
+def _split_auto_closed_same_name(
+    node: RepairNode,
+    auto_closed: Set[RepairNode],
+) -> None:
+    """Move content after a same-name child out of an auto-closed node."""
+    for child in list(node.content):
+        if isinstance(child, RepairNode):
+            _split_auto_closed_same_name(child, auto_closed)
 
     if (
-        not node.auto_closed
+        node not in auto_closed
         or node.parent is None
         or node.parent.name == 'document'
     ):
         return
 
     idx = None
-    for i, child in enumerate(node.children):
-        if isinstance(child, Node) and child.name == node.name:
+    for i, child in enumerate(node.content):
+        if isinstance(child, RepairNode) and child.name == node.name:
             idx = i
             break
 
     if idx is None:
         return
 
-    moved = node.children[idx:]
-    node.children = node.children[:idx]
+    moved = node.content[idx:]
+    node.content = node.content[:idx]
 
     parent = node.parent
     try:
-        pos = parent.children.index(node)
+        pos = parent.content.index(node)
     except ValueError:
         return
 
-    parent.children[pos + 1:pos + 1] = moved
+    parent.content[pos + 1:pos + 1] = moved
 
     for item in moved:
-        if isinstance(item, Node):
+        if isinstance(item, RepairNode):
             item.parent = parent
-            _split_auto_closed_same_name(item)
+            _split_auto_closed_same_name(item, auto_closed)
 
 
-def _serialize_segment(segment: TextSegment) -> str:
-    if segment.raw:
-        return segment.text
-    if segment.is_cdata:
-        return CDATA_START + _escape_cdata_ends(segment.text) + CDATA_END
+def _serialize_repair_content(item: _RepairContent) -> str:
+    """Serialize one explicit repair-tree content item."""
+    if isinstance(item, RepairNode):
+        return _serialize_repair_tree(item)
+
+    if isinstance(item, SelfClosingTag):
+        return _format_start_tag(item.name, item.attrs, self_close=True)
+
+    if isinstance(item, Comment):
+        return f'<!--{item.body}-->'
+
+    if item.kind is RepairTextKind.CDATA:
+        return CDATA_START + _escape_cdata_ends(item.text) + CDATA_END
+
     return _escape_xml_entity(
-        segment.text,
-        preserve_entities=segment.preserve_entities,
+        item.text,
+        preserve_entities=item.kind is RepairTextKind.SOURCE,
     )
 
 
@@ -1353,15 +1488,12 @@ def _clean_attr_name(raw: str) -> str:
 
 def _fix_comment(comment: str) -> str:
     """
-    Normalize a comment token to a well-formed XML comment.
+    Normalize a comment token to its well-formed body.
 
-    - Unterminated comments are closed with '-->'.
-    - Illegal '--' inside comment body is sanitized to '- -'.
+    - Unterminated comments need no explicit closing marker here.
+    - Illegal '--' inside the body is sanitized to '- -'.
     - A trailing '-' is padded with a space.
     """
-    if not comment.startswith('<!--'):
-        return comment
-
     body = comment[4:]
 
     if body.endswith('-->'):
@@ -1373,7 +1505,7 @@ def _fix_comment(comment: str) -> str:
     if body.endswith('-'):
         body += ' '
 
-    return f'<!--{body}-->'
+    return body
 
 
 def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
@@ -1470,16 +1602,28 @@ def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
     return attrs
 
 
+def _format_start_tag(
+    name: str,
+    attrs: Dict[str, str],
+    self_close: bool = False,
+) -> str:
+    """Format a standardized start or self-closing tag."""
+    parts = [name]
+    for key, value in attrs.items():
+        parts.append(f'{key}="{_escape_attr_value(value)}"')
+    return '<' + ' '.join(parts) + ('/>' if self_close else '>')
+
+
 def _fix_start_tag(
     full: str,
     name: str,
-    self_close: bool
-) -> Tuple[Dict[str, str], str]:
+    self_close: bool,
+) -> Dict[str, str]:
     """
-    Parse a raw start tag string and rebuild it as a well-formed tag with
-    standardized attributes.
+    Parse a raw start tag string and return its standardized attributes.
 
-    Returns (fixed_attributes, fixed_tag_string).
+    Attribute values remain undecoded so serialization can preserve valid
+    entities and normalization can decode them exactly once.
     """
     end = len(full) - 1 if full.endswith('>') else len(full)
 
@@ -1492,25 +1636,18 @@ def _fix_start_tag(
             inner_end = k
 
     inner = full[1 + len(name):inner_end]
-    attrs = _parse_and_fix_attributes(inner)
-
-    parts = [name]
-    for key, value in attrs.items():
-        parts.append(f'{key}="{_escape_attr_value(value)}"')
-    tag = '<' + ' '.join(parts) + ('/>' if self_close else '>')
-
-    return attrs, tag
+    return _parse_and_fix_attributes(inner)
 
 
 def _parse_xml_tag(
     xml: str,
     pos: int
-) -> Optional[Tuple[str, Optional[str], str, int, int]]:
+) -> Optional[ParsedTag]:
     """
     Try to parse an XML tag (comment, opening, closing, self-closing) from given position.
 
     Returns:
-        Tuple (tag_type, name_or_None, full_tag_str, start_pos, end_pos) on success, None on failure.
+        ParsedTag(kind, name, full, start, end) on success, None on failure.
         Tag types: 'comment', 'end' (closing tag), 'start' (opening tag), 'self_close' (self-closing tag)
 
     Attribute values are scanned quote-aware. A '>' inside an open quote only ends
@@ -1531,10 +1668,10 @@ def _parse_xml_tag(
         if end == -1:
             nxt = xml.find('<', i + 4)
             if nxt == -1:
-                return ('comment', None, xml[i:], i, n)
-            return ('comment', None, xml[i:nxt], i, nxt)
+                return ParsedTag('comment', None, xml[i:], i, n)
+            return ParsedTag('comment', None, xml[i:nxt], i, nxt)
         end += 3
-        return ('comment', None, xml[i:end], i, end)
+        return ParsedTag('comment', None, xml[i:end], i, end)
 
     # 2. Closing tag: </name> (attributes, if any, are dropped on serialization)
     if xml.startswith('</', i):
@@ -1546,7 +1683,7 @@ def _parse_xml_tag(
         if not match:
             return None
         name = match.group()
-        return ('end', name, xml[i:end + 1], i, end + 1)
+        return ParsedTag('end', name, xml[i:end + 1], i, end + 1)
 
     # 3. Opening or self-closing tag: <name ...> / <name .../>
     j = i + 1
@@ -1567,9 +1704,9 @@ def _parse_xml_tag(
 
     # Fast return for the most common attribute-less tags.
     if j < n and xml[j] == '>':
-        return ('start', name, xml[i:j + 1], i, j + 1)
+        return ParsedTag('start', name, xml[i:j + 1], i, j + 1)
     if xml.startswith('/>', j):
-        return ('self_close', name, xml[i:j + 2], i, j + 2)
+        return ParsedTag('self_close', name, xml[i:j + 2], i, j + 2)
 
     while j < n:
         c = xml[j]
@@ -1582,8 +1719,8 @@ def _parse_xml_tag(
                 # '>' it extends to the end of the string.
                 gt = xml.find('>', j + 1)
                 if gt == -1:
-                    return ('start', name, xml[i:], i, n)
-                return ('start', name, xml[i:gt + 1], i, gt + 1)
+                    return ParsedTag('start', name, xml[i:], i, n)
+                return ParsedTag('start', name, xml[i:gt + 1], i, gt + 1)
 
             # A '>' inside the quotes ends the tag early only when no closing
             # quote appears before the next '<' (unclosed attribute quote);
@@ -1592,7 +1729,7 @@ def _parse_xml_tag(
             if gt != -1:
                 next_lt = xml.find('<', gt + 1)
                 if next_lt != -1 and next_lt < close_quote:
-                    return ('start', name, xml[i:gt + 1], i, gt + 1)
+                    return ParsedTag('start', name, xml[i:gt + 1], i, gt + 1)
 
             j = close_quote + 1
             continue
@@ -1603,8 +1740,8 @@ def _parse_xml_tag(
             while k > i and xml[k].isspace():
                 k -= 1
             if k > i and xml[k] == '/':
-                return ('self_close', name, full_tag, i, j + 1)
-            return ('start', name, full_tag, i, j + 1)
+                return ParsedTag('self_close', name, full_tag, i, j + 1)
+            return ParsedTag('start', name, full_tag, i, j + 1)
 
         if c.isspace() or c in '=/':
             j += 1

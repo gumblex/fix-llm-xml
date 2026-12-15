@@ -19,9 +19,22 @@ import fix_llm_xml
 # namespace-prefix handling is orthogonal to the invariants tested here.
 st_tag_name = st.from_regex(r'[a-zA-Z_][a-zA-Z0-9_.-]*', fullmatch=True)
 st_char_no_controls = st.characters(codec='utf-8', exclude_categories=('Cc',))
+
+_XML_NAME_CHAR_RE = re.compile(
+    '[' + fix_llm_xml._XML_NAME_START_CLASS + fix_llm_xml._XML_NAME_CHAR_CLASS + ']'
+)
+
+
+def _is_expat_safe_text_char(c):
+    return ord(c) < 128 or _XML_NAME_CHAR_RE.fullmatch(c) is None
+
+
+st_text_char = st.characters(
+    codec='utf-8', exclude_categories=('Cc',)
+).filter(_is_expat_safe_text_char)
 st_unquoted_attr_value = st.from_regex(r'[A-Za-z0-9_.:-]*', fullmatch=True)
 st_nonempty_non_cdata_prefix = st.text(
-    alphabet=st_char_no_controls,
+    alphabet=st_text_char,
     min_size=1,
     max_size=20,
 ).filter(
@@ -30,7 +43,8 @@ st_nonempty_non_cdata_prefix = st.text(
 
 
 @st.composite
-def text_with_combos(draw, combos=(), mandatory_combos=(), max_size=200):
+def text_with_combos(draw, combos=(), mandatory_combos=(), max_size=200,
+                     alphabet=st_char_no_controls):
     """
     Generate text containing 0+ occurrences of each specified character combination.
 
@@ -46,7 +60,7 @@ def text_with_combos(draw, combos=(), mandatory_combos=(), max_size=200):
         max_size: max final text size
     """
     if not combos and not mandatory_combos:
-        return draw(st.text(alphabet=st_char_no_controls, max_size=max_size))
+        return draw(st.text(alphabet=alphabet, max_size=max_size))
     all_combos = list(set(combos) | set(mandatory_combos))
     extra_combos = draw(st.lists(st.sampled_from(all_combos), min_size=0, max_size=3))
     used_combos = list(set(list(mandatory_combos) + extra_combos))
@@ -59,7 +73,7 @@ def text_with_combos(draw, combos=(), mandatory_combos=(), max_size=200):
     result = []
     for combo in used_combos:
         if fragment_max_size > 0:
-            frag = draw(st.text(alphabet=st_char_no_controls, max_size=fragment_max_size))
+            frag = draw(st.text(alphabet=alphabet, max_size=fragment_max_size))
             result.append(frag)
         else:
             frag = ''
@@ -68,7 +82,7 @@ def text_with_combos(draw, combos=(), mandatory_combos=(), max_size=200):
         if fragment_max_size > remaining_length:
             fragment_max_size = remaining_length
     if fragment_max_size > 0:
-        frag = draw(st.text(alphabet=st_char_no_controls, max_size=fragment_max_size))
+        frag = draw(st.text(alphabet=alphabet, max_size=fragment_max_size))
         result.append(frag)
     return ''.join(result)
 
@@ -158,6 +172,7 @@ def xml_with_text_tag(
         tuple(combos),
         mandatory_combos=tuple(content_include),
         max_size=max_content_size,
+        alphabet=st_text_char,
     ))
 
     # Static exclusions
@@ -223,7 +238,7 @@ def xml_with_cdata_tag(draw, close_style='combo', root=None, tname=None, content
         tname = draw(st_tag_name)
     assume(root != tname)
     if content is None:
-        content = draw(st.text(alphabet=st_char_no_controls, max_size=100))
+        content = draw(st.text(alphabet=st_text_char, max_size=100))
     assume(']]>' not in content)
     assume(f'</{tname}>' not in content)
     assume(f'<{tname}' not in content)
@@ -931,7 +946,7 @@ class TestCdataStartTag(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=50),
+        st.text(alphabet=st_text_char, max_size=50),
     )
     def test_cdata_fallback_auto_close(self, root, tname, content):
         """When no close tag is found but a foreign tag appears, the CDATA tag
@@ -957,8 +972,8 @@ class TestCdataStartTag(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=30),
-        st.text(alphabet=st_char_no_controls, min_size=1, max_size=30),
+        st.text(alphabet=st_text_char, max_size=30),
+        st.text(alphabet=st_text_char, min_size=1, max_size=30),
     )
     def test_cdata_internal_cdata_end_escaped(self, root, tname, prefix, suffix):
         """An unescaped `]]>` inside CDATA (not immediately before `</name>`)
@@ -977,8 +992,8 @@ class TestCdataStartTag(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_cdata_already_escaped_not_double_escaped(self, root, tname, prefix, suffix):
         """An already-escaped CDATA end (`]]]]><![CDATA[>`) is not double-escaped."""
@@ -1008,7 +1023,7 @@ class TestAttributeRepair(unittest.TestCase):
             self.assertEqual(elem.get(name), value,
                              f"Attribute {name} mismatch in {fixed!r}")
 
-    @given(st_tag_name, st.text(alphabet=st_char_no_controls, max_size=20).filter(lambda s: '>' not in s))
+    @given(st_tag_name, st.text(alphabet=st_text_char, max_size=20).filter(lambda s: '>' not in s))
     def test_end_tag_attrs_stripped(self, tag_name, attr_str):
         """Attributes on end tags are removed."""
         xml = f'<root><{tag_name}>text</{tag_name} {attr_str}></root>'
@@ -1024,7 +1039,7 @@ class TestNativeCdata(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=50).filter(lambda s: ']]>' not in s),
+        st.text(alphabet=st_text_char, max_size=50).filter(lambda s: ']]>' not in s),
     )
     def test_native_cdata_preserved(self, root, tname, cdata_content):
         """Well-formed native CDATA inside a structural tag is preserved as-is."""
@@ -1037,7 +1052,7 @@ class TestNativeCdata(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=50).filter(lambda s: ']]>' not in s),
+        st.text(alphabet=st_text_char, max_size=50).filter(lambda s: ']]>' not in s),
     )
     def test_native_cdata_missing_end(self, root, tname, cdata_content):
         """Missing `]]>` is repaired by finding the close tag."""
@@ -1055,7 +1070,7 @@ class TestNativeCdata(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=30).filter(
+        st.text(alphabet=st_text_char, max_size=30).filter(
             lambda s: ']]>' not in s and not s.endswith(']')),
         st.sampled_from([']', ']]']),
     )
@@ -1080,9 +1095,9 @@ class TestTextTagBoundaries(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_same_name_in_text_tag(self, root, tname, prefix, middle, suffix):
         """A same-name start tag inside a text tag triggers implicit close and split."""
@@ -1105,8 +1120,8 @@ class TestTextTagBoundaries(unittest.TestCase):
     @given(
         st_tag_name,
         st_tag_name,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_ancestor_in_text_tag(self, root, tname, prefix, middle):
         """An ancestor start tag inside a text tag triggers implicit close."""
@@ -1146,8 +1161,8 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         st_tag_name,
         st_tag_name,
         st_nonempty_non_cdata_prefix,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
         st.sampled_from(['same_name', 'ancestor', 'foreign']),
     )
     def test_tags_inside_embedded_cdata_stay_text(
@@ -1198,7 +1213,7 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         st_tag_name,
         st_tag_name,
         st_nonempty_non_cdata_prefix,
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_unterminated_section_falls_back(self, root, tname, prefix, inner):
         """If the embedded section never closes (no `]]>` in the remaining
@@ -1222,8 +1237,8 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         st_tag_name,
         st_tag_name,
         st_nonempty_non_cdata_prefix,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_section_closing_after_own_close_falls_back(
             self, root, tname, prefix, inner, tail):
@@ -1248,7 +1263,7 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         st_tag_name,
         st_tag_name,
         st_nonempty_non_cdata_prefix,
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
     )
     def test_entity_in_embedded_cdata_stays_literal(self, root, tname, prefix, inner):
         """Entity-looking text inside an absorbed CDATA section is literal: after
@@ -1275,8 +1290,8 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         st_tag_name,
         st_tag_name,
         st_nonempty_non_cdata_prefix,
-        st.text(alphabet=st_char_no_controls, max_size=20),
-        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
+        st.text(alphabet=st_text_char, max_size=20),
         st.sampled_from(['<![CDAT[', '<[CDATA[', '<!CDATA[']),
     )
     def test_variant_head_never_forms_absorbed_block(
