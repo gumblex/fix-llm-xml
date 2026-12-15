@@ -1228,6 +1228,34 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         self.assertEqual(extracted, xml_unescape(f"{prefix}<![CDATA[{inner}"))
 
 
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st_nonempty_non_cdata_prefix,
+        st.text(alphabet=st_char_no_controls, max_size=20),
+    )
+    def test_entity_in_embedded_cdata_stays_literal(self, root, tname, prefix, inner):
+        """Entity-looking text inside an absorbed CDATA section is literal: after
+        fixing and parsing, the section is recovered verbatim, with `&lt;` staying
+        plain text instead of being read as `<`."""
+        assume(root != tname)
+        # A trailing boundary character would fuse with `<![CDATA[` into a
+        # lenient CDATA start tag and change the handling mode.
+        assume(prefix[-1] not in '<[{(!')
+        for part in (prefix, inner):
+            assume('<' not in part and '&' not in part and ']]>' not in part)
+        content = f"{prefix}<![CDATA[text &lt; {inner}]]>"
+        xml = f"<{root}><{tname}>{content}</{tname}></{root}>"
+
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
+        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        extracted = parse_and_extract_text(fixed, tname)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(
+            extracted, content,
+            f"CDATA entity not kept literal.\nXML: {xml!r}\nFixed: {fixed!r}")
+
+
 class TestEscapeCdataEnds(unittest.TestCase):
     """Invariants for fix_llm_xml._escape_cdata_ends."""
 
@@ -1275,6 +1303,13 @@ class TestEscapeXmlText(unittest.TestCase):
         once = fix_llm_xml._escape_xml_entity(s)
         twice = fix_llm_xml._escape_xml_entity(once)
         self.assertEqual(once, twice)
+
+    @given(text_with_combos(combos=('<', '>', '&', '&lt;', '&gt;', '&amp;')))
+    def test_literal_mode_escapes_all_specials(self, s):
+        """With preserve_entities=False no entity is recognized: the result equals
+        a plain escape of every special character."""
+        escaped = fix_llm_xml._escape_xml_entity(s, preserve_entities=False)
+        self.assertEqual(escaped, saxutils.escape(s))
 
 
 class TestGetXmlTagContent(unittest.TestCase):

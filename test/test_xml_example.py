@@ -642,6 +642,16 @@ class TestFixXmlPlainTextTags(unittest.TestCase):
         self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, ["B"]), expected)
 
 
+    def test_text_tag_cdata_entity_literal(self):
+        """Entities inside an absorbed CDATA section are literal text and are escaped on output"""
+        xml = '<root><code>aaa &lt; bbb<edit><![CDATA[text &lt; after]]></edit></code></root>'
+        expected = '<root><code>aaa &lt; bbb&lt;edit&gt;&lt;![CDATA[text &amp;lt; after]]&gt;&lt;/edit&gt;</code></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, ["code"])
+        self.assertEqual(expected, fixed)
+        code = ET.fromstring(fixed).find("code")
+        self.assertEqual("aaa < bbb<edit><![CDATA[text &lt; after]]></edit>", code.text)
+
+
 class TestFixXmlCdataStartTags(unittest.TestCase):
     """CDATA start tag behavior: start tag followed by a CDATA-like prefix."""
 
@@ -726,6 +736,13 @@ class TestFixXmlCdataStartTags(unittest.TestCase):
         xml = "<root><file><![CDATA[abc<other>x</other></root>"
         expected = "<root><file><![CDATA[abc]]></file><other>x</other></root>"
         self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, []), expected)
+
+
+    def test_cdata_header_without_bracket(self):
+        """A CDATA header missing the opening bracket is completed to the standard form"""
+        xml = "<root><file><![CDATAabc]]></file></root>"
+        expected = "<root><file><![CDATA[abc]]></file></root>"
+        self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml), expected)
 
 
 class TestFixXmlNativeCdata(unittest.TestCase):
@@ -925,18 +942,17 @@ class TestTagCandidateValidation(unittest.TestCase):
     """Validation of raw tag candidates before they enter the tree."""
 
     def test_name_char_predicates(self):
-        self.assertTrue(fix_llm_xml._is_xml_name_start_char('A'))
-        self.assertTrue(fix_llm_xml._is_xml_name_start_char('_'))
-        self.assertTrue(fix_llm_xml._is_xml_name_start_char(':'))
-        self.assertFalse(fix_llm_xml._is_xml_name_start_char('1'))
-        self.assertFalse(fix_llm_xml._is_xml_name_start_char('-'))
+        self.assertTrue(fix_llm_xml.XML_NAME_START_RE.fullmatch('A'))
+        self.assertTrue(fix_llm_xml.XML_NAME_START_RE.fullmatch('_'))
+        self.assertTrue(fix_llm_xml.XML_NAME_START_RE.fullmatch(':'))
+        self.assertFalse(fix_llm_xml.XML_NAME_START_RE.fullmatch('1'))
+        self.assertFalse(fix_llm_xml.XML_NAME_START_RE.fullmatch('-'))
 
-        self.assertTrue(fix_llm_xml._is_xml_name_char('1'))
-        self.assertTrue(fix_llm_xml._is_xml_name_char('-'))
-        self.assertTrue(fix_llm_xml._is_xml_name_char('.'))
-        self.assertFalse(fix_llm_xml._is_xml_name_char('<'))
-        self.assertFalse(fix_llm_xml._is_xml_name_char(' '))
-        self.assertFalse(fix_llm_xml._is_xml_name_char('ab'))
+        self.assertTrue(fix_llm_xml.TAG_NAME_CHAR_RUN_RE.fullmatch('1'))
+        self.assertTrue(fix_llm_xml.TAG_NAME_CHAR_RUN_RE.fullmatch('-'))
+        self.assertTrue(fix_llm_xml.TAG_NAME_CHAR_RUN_RE.fullmatch('.'))
+        self.assertFalse(fix_llm_xml.TAG_NAME_CHAR_RUN_RE.fullmatch('<'))
+        self.assertFalse(fix_llm_xml.TAG_NAME_CHAR_RUN_RE.fullmatch(' '))
 
     def test_reject_lt_outside_quote_in_start_tag(self):
         for candidate in (

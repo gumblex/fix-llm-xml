@@ -7,12 +7,13 @@ handles these edge cases while preserving content integrity, designed specifical
 LLM output scenarios.
 """
 import re
+from bisect import bisect_right
 from typing import Optional, Dict, List, Iterable, Tuple, Any, Set, NamedTuple
 
 import xmltodict
 from lxml import etree
 
-VERSION = '1.2'
+VERSION = '1.3'
 
 # ------------------------------
 # Constant Definitions
@@ -23,29 +24,55 @@ CDATA_END = ']]>'
 # Escaped sequence for CDATA_END that can be safely embedded inside CDATA sections
 ESCAPED_CDATA_END = ']]]]><![CDATA[>'
 
-# Regex for valid XML tag names (supports namespace prefixes like `ns:tag`)
-TAG_NAME_RE = re.compile(
-    r'[:A-Z_a-z'
+# XML name character classes (start char / name char), shared by the name regexes
+_XML_NAME_START_CLASS = (
+    r':A-Z_a-z'
     r'\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF'
     r'\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F'
     r'\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD'
     r'\U00010000-\U000EFFFF'
-    r']'
-    r'[:A-Z_a-z0-9.\-'
+)
+_XML_NAME_CHAR_CLASS = (
+    r':A-Z_a-z0-9.\-'
     r'\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF'
     r'\u0300-\u036F\u0370-\u037D\u037F-\u1FFF'
     r'\u200C-\u200D\u203F-\u2040\u2070-\u218F'
     r'\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD'
     r'\U00010000-\U000EFFFF'
-    r']*'
+)
+# Regex for valid XML tag names (supports namespace prefixes like `ns:tag`)
+TAG_NAME_RE = re.compile(
+    '[' + _XML_NAME_START_CLASS + ']'
+    '[' + _XML_NAME_CHAR_CLASS + ']*'
+)
+# A run of XML name chars, used to skip whole attribute tokens at once
+TAG_NAME_CHAR_RUN_RE = re.compile('[' + _XML_NAME_CHAR_CLASS + ']+')
+XML_NAME_START_RE = re.compile('[' + _XML_NAME_START_CLASS + ']')
+INVALID_ATTR_NAME_CHAR_RE = re.compile('[^' + _XML_NAME_CHAR_CLASS + ']+')
+# NCName classes and the QName built from them: at most one colon, and each
+# part must be a non-empty NCName
+_NCNAME_START_CLASS = _XML_NAME_START_CLASS.replace(':', '', 1)
+_NCNAME_CHAR_CLASS = _XML_NAME_CHAR_CLASS.replace(':', '', 1)
+QNAME_RE = re.compile(
+    '[' + _NCNAME_START_CLASS + ']'
+    '[' + _NCNAME_CHAR_CLASS + ']*'
+    '(?:'
+    ':'
+    '[' + _NCNAME_START_CLASS + ']'
+    '[' + _NCNAME_CHAR_CLASS + ']*'
+    ')?'
 )
 # Compatible CDATA opening prefix, matched immediately after a start tag
-CDATA_PREFIX_RE = re.compile(r'[<\[({!]{1,4}CDATA[\[({>]', re.IGNORECASE)
+CDATA_PREFIX_RE = re.compile(r'(?:[<\[({!]{1,4}CDATA[\[({>]|<!\[CDATA)', re.IGNORECASE)
 # CDATA-like prefix matched at plain content positions. Unlike CDATA_PREFIX_RE it never
 # ends with '>', so legitimate tags such as <cdata> are never mistaken for a CDATA prefix.
-CDATA_TEXT_PREFIX_RE = re.compile(r'[<\[({!]{1,4}CDATA[\[({]', re.IGNORECASE)
+CDATA_TEXT_PREFIX_RE = re.compile(r'(?:[<\[({!]{1,4}CDATA[\[({]|<!\[CDATA)', re.IGNORECASE)
+# Entity tail shared by the valid-entity and invalid-ampersand regexes
+_XML_ENTITY_TAIL = r'(?:#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);'
 # Regex to detect valid XML entities (e.g. &lt;, &#160;, &#xA0;)
-XML_ENTITY_RE = re.compile(r'&(?:#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);')
+XML_ENTITY_RE = re.compile('&' + _XML_ENTITY_TAIL)
+# Ampersand that does not start a valid XML entity, i.e. one that must be escaped
+INVALID_XML_AMP_RE = re.compile('&(?!' + _XML_ENTITY_TAIL + ')')
 # Trailing "correct or wrongly written CDATA end" residue immediately before a closing tag
 TRAILING_CDATA_END_RE = re.compile(r'(?:</CDATA>|]]?|]]?\s*>>?)\s*$', re.IGNORECASE)
 
@@ -53,61 +80,8 @@ def _is_valid_tag_name(name: str) -> bool:
     """
     Reject names that cannot be safely serialized as an lxml-compatible QName.
     """
-    if not name:
-        return False
-    parts = name.split(':')
-    if len(parts) > 2:
-        return False
-    for part in parts:
-        if not part:
-            return False
-        if part[0] == ':' or not _is_xml_name_start_char(part[0]):
-            return False
-        for c in part[1:]:
-            if c == ':' or not _is_xml_name_char(c):
-                return False
-    return True
+    return QNAME_RE.fullmatch(name) is not None
 
-
-def _is_xml_name_start_char(ch: str) -> bool:
-    if len(ch) != 1:
-        return False
-
-    o = ord(ch)
-    return (
-        o == 0x3A or  # :
-        o == 0x5F or  # _
-        0x41 <= o <= 0x5A or        # A-Z
-        0x61 <= o <= 0x7A or        # a-z
-        0xC0 <= o <= 0xD6 or
-        0xD8 <= o <= 0xF6 or
-        0xF8 <= o <= 0x2FF or
-        0x370 <= o <= 0x37D or
-        0x37F <= o <= 0x1FFF or
-        0x200C <= o <= 0x200D or
-        0x2070 <= o <= 0x218F or
-        0x2C00 <= o <= 0x2FEF or
-        0x3001 <= o <= 0xD7FF or
-        0xF900 <= o <= 0xFDCF or
-        0xFDF0 <= o <= 0xFFFD or
-        0x10000 <= o <= 0xEFFFF
-    )
-
-
-def _is_xml_name_char(ch: str) -> bool:
-    if len(ch) != 1:
-        return False
-
-    o = ord(ch)
-    return (
-        _is_xml_name_start_char(ch)
-        or o == 0x2D      # -
-        or o == 0x2E      # .
-        or 0x30 <= o <= 0x39  # 0-9
-        or o == 0xB7
-        or 0x300 <= o <= 0x36F
-        or 0x203F <= o <= 0x2040
-    )
 
 # ------------------------------
 # Data Structures
@@ -120,12 +94,13 @@ class Token(NamedTuple):
 
 
 class TextSegment:
-    __slots__ = ('text', 'is_cdata', 'raw')
+    __slots__ = ('text', 'is_cdata', 'raw', 'preserve_entities')
 
-    def __init__(self, text: str, is_cdata: bool = False, raw: bool = False):
+    def __init__(self, text: str, is_cdata: bool = False, raw: bool = False, preserve_entities: bool = True):
         self.text = text
         self.is_cdata = is_cdata
         self.raw = raw
+        self.preserve_entities = preserve_entities
 
 
 class Node:
@@ -282,8 +257,7 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
     """
     text_tags_set = set(text_tags)
 
-    tokens = _tokenize(xml)
-    _, closes_of = _index_tokens(tokens)
+    tokens, closes_of, parsed_tags = _scan_tokens(xml)
 
     doc = Node('document', '', None)
     stack = [doc]
@@ -299,7 +273,7 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
             if top.cdata_start:
                 new_pos = _consume_cdata_start_tag(xml, top, tokens, closes_of)
             else:
-                new_pos = _consume_text_tag(xml, top, tokens, closes_of)
+                new_pos = _consume_text_tag(xml, top, parsed_tags, closes_of)
             stack.pop()
             pos = new_pos
             continue
@@ -328,7 +302,9 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
             pos = prefix_match.end()
             continue
 
-        parsed = _parse_xml_tag(xml, pos)
+        parsed = parsed_tags.get(pos)
+        if parsed is None:
+            parsed = _parse_xml_tag(xml, pos)
         if parsed is None:
             _append_text_segment(top, '<')
             pos += 1
@@ -341,13 +317,13 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
             pos = e
 
         elif kind == 'self_close':
-            _, _, fixed_tag = _fix_start_tag(full, self_close=True)
+            _, fixed_tag = _fix_start_tag(full, name, True)
             _append_text_segment(top, fixed_tag, raw=True)
             pos = e
 
         elif kind == 'start':
             # Attributes are parsed and standardized at node creation
-            _, fixed_attrs, fixed_tag = _fix_start_tag(full, self_close=False)
+            fixed_attrs, fixed_tag = _fix_start_tag(full, name, False)
             node = Node(name, fixed_tag, top, attrs=fixed_attrs)
             top.children.append(node)
 
@@ -372,7 +348,7 @@ def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
             pos = e
 
         else:  # 'end'
-            handled = _handle_end_tag(stack, name, s, tokens, closes_of)
+            handled = _handle_end_tag(stack, name, s, closes_of)
             if not handled:
                 _append_text_segment(stack[-1], full)
             pos = e
@@ -418,8 +394,26 @@ def get_xml_tag_text(value) -> str:
 # ------------------------------
 # Internal Helpers
 # ------------------------------
-def _tokenize(xml: str) -> List[Token]:
+def _scan_tokens(
+    xml: str
+) -> Tuple[
+    List[Token],
+    Dict[str, List[int]],
+    Dict[int, Tuple[str, Optional[str], str, int, int]]
+]:
+    """
+    Scan the input once, producing:
+
+    - the token list;
+    - the closing index: tag name -> ascending start positions of its
+      closing tags (queried via bisect_right);
+    - a cache of tag parse results keyed by tag start position, so the
+      main flow never parses the same tag twice.
+    """
     tokens: List[Token] = []
+    closes_of: Dict[str, List[int]] = {}
+    parsed_tags: Dict[int, Tuple[str, Optional[str], str, int, int]] = {}
+
     pos = 0
     n = len(xml)
 
@@ -442,22 +436,17 @@ def _tokenize(xml: str) -> List[Token]:
 
         kind, name, full, s, e = parsed
         tokens.append(Token(kind, name, s, e))
+
+        # _parse_xml_tag is a pure function, so callers reaching this position
+        # can reuse the cached result instead of parsing the tag again.
+        parsed_tags[s] = parsed
+
+        if kind == 'end':
+            closes_of.setdefault(name, []).append(s)
+
         pos = e
 
-    return tokens
-
-
-def _index_tokens(tokens: List[Token]) -> Tuple[Dict[str, List[int]], Dict[str, List[int]]]:
-    opens_of: Dict[str, List[int]] = {}
-    closes_of: Dict[str, List[int]] = {}
-
-    for idx, token in enumerate(tokens):
-        if token.kind == 'start':
-            opens_of.setdefault(token.name, []).append(idx)
-        elif token.kind == 'end':
-            closes_of.setdefault(token.name, []).append(idx)
-
-    return opens_of, closes_of
+    return tokens, closes_of, parsed_tags
 
 
 def _next_token_index(tokens: List[Token], pos: int) -> int:
@@ -472,43 +461,34 @@ def _next_token_index(tokens: List[Token], pos: int) -> int:
 
 
 def _next_close_after_pos(
-    tokens: List[Token],
     closes_of: Dict[str, List[int]],
     name: str,
     pos: int
 ) -> Optional[int]:
-    lst = closes_of.get(name)
-    if not lst:
+    positions = closes_of.get(name)
+    if not positions:
         return None
 
-    lo, hi = 0, len(lst)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if tokens[lst[mid]].start <= pos:
-            lo = mid + 1
-        else:
-            hi = mid
-
-    if lo >= len(lst):
+    idx = bisect_right(positions, pos)
+    if idx >= len(positions):
         return None
 
-    return tokens[lst[lo]].start
+    return positions[idx]
 
 
 def _can_close_later(
     node: Node,
     pos: int,
-    tokens: List[Token],
     closes_of: Dict[str, List[int]]
 ) -> bool:
-    next_own = _next_close_after_pos(tokens, closes_of, node.name, pos)
+    next_own = _next_close_after_pos(closes_of, node.name, pos)
     if next_own is None:
         return False
 
     next_ancestor = None
     parent = node.parent
     while parent is not None and parent.name != 'document':
-        nxt = _next_close_after_pos(tokens, closes_of, parent.name, pos)
+        nxt = _next_close_after_pos(closes_of, parent.name, pos)
         if nxt is not None and (next_ancestor is None or nxt < next_ancestor):
             next_ancestor = nxt
         parent = parent.parent
@@ -529,7 +509,6 @@ def _handle_end_tag(
     stack: List[Node],
     name: str,
     pos: int,
-    tokens: List[Token],
     closes_of: Dict[str, List[int]]
 ) -> bool:
     """
@@ -549,9 +528,9 @@ def _handle_end_tag(
 
     is_abnormal_root_close = False
     if match_idx == 1:
-        close_indices = closes_of.get(name)
-        if close_indices:
-            last_close_pos = tokens[close_indices[-1]].start
+        close_positions = closes_of.get(name)
+        if close_positions:
+            last_close_pos = close_positions[-1]
             if pos < last_close_pos:
                 match_idx = None
                 is_abnormal_root_close = True
@@ -570,7 +549,7 @@ def _handle_end_tag(
         # 当作文本保留，便于序列化时转义为 &lt;/root&gt;。
         while len(stack) > 2:
             top = stack[-1]
-            if _can_close_later(top, pos, tokens, closes_of):
+            if _can_close_later(top, pos, closes_of):
                 return True
             top.auto_closed = True
             stack.pop()
@@ -584,7 +563,7 @@ def _handle_end_tag(
     # conservatively at the root node
     while len(stack) > 2:
         top = stack[-1]
-        if _can_close_later(top, pos, tokens, closes_of):
+        if _can_close_later(top, pos, closes_of):
             break
         top.auto_closed = True
         stack.pop()
@@ -601,7 +580,7 @@ def _match_cdata_open(xml: str, pos: int) -> Optional[Tuple[str, int]]:
 def _consume_text_tag(
     xml: str,
     node: Node,
-    tokens: List[Token],
+    parsed_tags: Dict[int, Tuple[str, Optional[str], str, int, int]],
     closes_of: Dict[str, List[int]]
 ) -> int:
     """
@@ -613,7 +592,9 @@ def _consume_text_tag(
     CDATA section that closes (standard `]]>`) before this tag's own closing
     tag is consumed as one text chunk, so tag-like text inside it (including
     same-name/ancestor tag text) can never trigger the implicit-close boundary
-    rules below.
+    rules below. Entity-looking text inside that protected section is literal:
+    its `&` is escaped during serialization rather than preserved as an existing
+    XML entity.
     """
     tname = node.name
     n = len(xml)
@@ -635,7 +616,7 @@ def _consume_text_tag(
             content_start = prefix_match.end()
             section_end = xml.find(CDATA_END, content_start)
             next_own_close = _next_close_after_pos(
-                tokens, closes_of, tname, content_start - 1
+                closes_of, tname, content_start - 1
             )
             if (
                 section_end != -1
@@ -648,7 +629,11 @@ def _consume_text_tag(
                 # is kept as plain text and cannot hit the same-name-start
                 # implicit-close rule below.
                 section_end += len(CDATA_END)
-                _append_text_segment(node, xml[lt:section_end])
+                _append_text_segment(
+                    node,
+                    xml[lt:section_end],
+                    preserve_entities=False,
+                )
                 pos = section_end
             else:
                 # Unterminated section, or its `]]>` lies beyond this tag's
@@ -658,7 +643,9 @@ def _consume_text_tag(
                 pos = content_start
             continue
 
-        parsed = _parse_xml_tag(xml, lt)
+        parsed = parsed_tags.get(lt)
+        if parsed is None:
+            parsed = _parse_xml_tag(xml, lt)
         if parsed is None:
             _append_text_segment(node, '<')
             pos = lt + 1
@@ -673,7 +660,7 @@ def _consume_text_tag(
             if _is_ancestor_name(node, name):
                 node.auto_closed = True
                 return lt
-            if _can_close_later(node, lt, tokens, closes_of):
+            if _can_close_later(node, lt, closes_of):
                 _append_text_segment(node, full)
                 pos = e
                 continue
@@ -688,7 +675,7 @@ def _consume_text_tag(
             if _is_ancestor_name(node, name):
                 node.auto_closed = True
                 return lt
-            if _can_close_later(node, lt, tokens, closes_of):
+            if _can_close_later(node, lt, closes_of):
                 _append_text_segment(node, full)
                 pos = e
                 continue
@@ -696,7 +683,7 @@ def _consume_text_tag(
             return lt
 
         # Comment / self-closing token
-        if _can_close_later(node, lt, tokens, closes_of):
+        if _can_close_later(node, lt, closes_of):
             _append_text_segment(node, full)
             pos = e
             continue
@@ -783,11 +770,15 @@ def _consume_cdata_start_tag(
         if close_pos == -1:
             break
 
-        raw = xml[pos:close_pos]
-        if TRAILING_CDATA_END_RE.search(raw):
+        # In-place region search: with endpos=close_pos the trailing '$'
+        # anchor matches there, exactly like searching the slice
+        # xml[pos:close_pos]; match.start() is the absolute position where
+        # the CDATA-end residue starts.
+        match = TRAILING_CDATA_END_RE.search(xml, pos, close_pos)
+        if match:
             _append_text_segment(
                 node,
-                _strip_trailing_cdata_ends(raw),
+                xml[pos:match.start()],
                 is_cdata=True,
             )
             node.explicit_close = True
@@ -797,16 +788,14 @@ def _consume_cdata_start_tag(
         search_pos = close_pos + len(close_tag)
 
     # Priority 3/4: fallback to text-tag rules and boundary signals.
-    scan_pos = pos
+    ti = _next_token_index(tokens, pos)
     content_end = n
     close_end = n
     explicit = False
 
-    while scan_pos < n:
-        ti = _next_token_index(tokens, scan_pos)
-        if ti >= len(tokens):
-            break
-
+    # Tokens are sorted and non-overlapping, so after the initial lookup the
+    # cursor simply advances by one index per iteration.
+    while ti < len(tokens):
         kind, name, s, e = tokens[ti]
 
         # Normal own closing tag.
@@ -821,7 +810,7 @@ def _consume_cdata_start_tag(
         if kind == 'end':
             if _is_ancestor_name(node, name):
                 boundary = True
-            elif not _can_close_later(node, s, tokens, closes_of):
+            elif not _can_close_later(node, s, closes_of):
                 boundary = True
 
         elif kind == 'start':
@@ -829,11 +818,11 @@ def _consume_cdata_start_tag(
                 boundary = True
             elif _is_ancestor_name(node, name):
                 boundary = True
-            elif not _can_close_later(node, s, tokens, closes_of):
+            elif not _can_close_later(node, s, closes_of):
                 boundary = True
 
         else:
-            if not _can_close_later(node, s, tokens, closes_of):
+            if not _can_close_later(node, s, closes_of):
                 boundary = True
 
         if boundary:
@@ -842,7 +831,7 @@ def _consume_cdata_start_tag(
             explicit = False
             break
 
-        scan_pos = e
+        ti += 1
 
     raw = _strip_trailing_cdata_ends(xml[pos:content_end])
     _append_text_segment(node, raw, is_cdata=True)
@@ -857,7 +846,8 @@ def _append_text_segment(
     node: Node,
     text: str,
     is_cdata: bool = False,
-    raw: bool = False
+    raw: bool = False,
+    preserve_entities: bool = True
 ) -> None:
     if not text and not is_cdata:
         return
@@ -870,11 +860,12 @@ def _append_text_segment(
             isinstance(last, TextSegment)
             and last.is_cdata == is_cdata
             and last.raw == raw
+            and last.preserve_entities == preserve_entities
         ):
             last.text += text
             return
 
-    segment = TextSegment(text, is_cdata=is_cdata, raw=raw)
+    segment = TextSegment(text, is_cdata=is_cdata, raw=raw, preserve_entities=preserve_entities)
     if node.is_text_tag:
         node.segments.append(segment)
     else:
@@ -921,7 +912,11 @@ def _split_auto_closed_same_name(node: Node) -> None:
 
 def _serialize_node(node: Node) -> str:
     if node.name == 'document':
-        return ''.join(_serialize_child(child) for child in node.children)
+        return ''.join(
+            _serialize_node(child) if isinstance(child, Node)
+            else _serialize_segment(child)
+            for child in node.children
+        )
 
     parts = [node.start_tag]
 
@@ -933,16 +928,13 @@ def _serialize_node(node: Node) -> str:
                 parts.append(_serialize_segment(segment))
     else:
         for child in node.children:
-            parts.append(_serialize_child(child))
+            if isinstance(child, Node):
+                parts.append(_serialize_node(child))
+            else:
+                parts.append(_serialize_segment(child))
 
     parts.append(f'</{node.name}>')
     return ''.join(parts)
-
-
-def _serialize_child(child: Any) -> str:
-    if isinstance(child, Node):
-        return _serialize_node(child)
-    return _serialize_segment(child)
 
 
 def _serialize_segment(segment: TextSegment) -> str:
@@ -950,7 +942,10 @@ def _serialize_segment(segment: TextSegment) -> str:
         return segment.text
     if segment.is_cdata:
         return CDATA_START + _escape_cdata_ends(segment.text) + CDATA_END
-    return _escape_xml_entity(segment.text)
+    return _escape_xml_entity(
+        segment.text,
+        preserve_entities=segment.preserve_entities,
+    )
 
 
 def _escape_cdata_ends(s: str) -> str:
@@ -958,68 +953,26 @@ def _escape_cdata_ends(s: str) -> str:
     Escape all bare CDATA_END (]]>) sequences in string to valid embedded format.
     Avoids double escaping existing properly escaped CDATA_END sequences.
     """
-    parts = []
-    i = 0
-    n = len(s)
-
-    while i < n:
-        if s.startswith(ESCAPED_CDATA_END, i):
-            parts.append(ESCAPED_CDATA_END)
-            i += len(ESCAPED_CDATA_END)
-        elif s.startswith(CDATA_END, i):
-            parts.append(ESCAPED_CDATA_END)
-            i += len(CDATA_END)
-        else:
-            j = i
-            while j < n:
-                if s.startswith(ESCAPED_CDATA_END, j) or s.startswith(CDATA_END, j):
-                    break
-                j += 1
-            parts.append(s[i:j])
-            i = j
-
-    return ''.join(parts)
+    parts = s.split(ESCAPED_CDATA_END)
+    if len(parts) == 1:
+        return s.replace(CDATA_END, ESCAPED_CDATA_END)
+    return ESCAPED_CDATA_END.join(
+        part.replace(CDATA_END, ESCAPED_CDATA_END) for part in parts
+    )
 
 
-def _escape_xml_entity(s: str) -> str:
+def _escape_xml_entity(s: str, preserve_entities: bool = True) -> str:
     """
     Escape special characters (<, >, &) in normal XML text content, preserving valid existing XML entities.
+
+    When preserve_entities is False, entity-looking text such as `&lt;` is
+    treated as literal text, so its leading `&` is escaped as `&amp;`.
     """
-    parts = []
-    i = 0
-    n = len(s)
-
-    while i < n:
-        next_positions = (
-            s.find('<', i),
-            s.find('>', i),
-            s.find('&', i),
-        )
-
-        if next_positions == (-1, -1, -1):
-            parts.append(s[i:])
-            break
-
-        next_pos = min(p for p in next_positions if p != -1)
-        parts.append(s[i:next_pos])
-        i = next_pos
-
-        if s[i] == '<':
-            parts.append('&lt;')
-            i += 1
-        elif s[i] == '>':
-            parts.append('&gt;')
-            i += 1
-        else:
-            entity_match = XML_ENTITY_RE.match(s, i)
-            if entity_match:
-                parts.append(entity_match.group())
-                i = entity_match.end()
-            else:
-                parts.append('&amp;')
-                i += 1
-
-    return ''.join(parts)
+    if preserve_entities:
+        s = INVALID_XML_AMP_RE.sub('&amp;', s)
+    else:
+        s = s.replace('&', '&amp;')
+    return s.replace('<', '&lt;').replace('>', '&gt;')
 
 
 def _escape_attr_value(value: str) -> str:
@@ -1027,34 +980,12 @@ def _escape_attr_value(value: str) -> str:
     Escape characters that would break a double-quoted XML attribute value
     (<, >, "), preserving already valid XML entities.
     """
-    parts = []
-    i = 0
-    n = len(value)
-
-    while i < n:
-        c = value[i]
-        if c == '<':
-            parts.append('&lt;')
-            i += 1
-        elif c == '>':
-            parts.append('&gt;')
-            i += 1
-        elif c == '"':
-            parts.append('&quot;')
-            i += 1
-        elif c == '&':
-            entity_match = XML_ENTITY_RE.match(value, i)
-            if entity_match:
-                parts.append(entity_match.group())
-                i = entity_match.end()
-            else:
-                parts.append('&amp;')
-                i += 1
-        else:
-            parts.append(c)
-            i += 1
-
-    return ''.join(parts)
+    return (
+        INVALID_XML_AMP_RE.sub('&amp;', value)
+        .replace('<', '&lt;')
+        .replace('>', '&gt;')
+        .replace('"', '&quot;')
+    )
 
 
 def _strip_trailing_cdata_ends(s: str) -> str:
@@ -1070,13 +1001,13 @@ def _clean_attr_name(raw: str) -> str:
     allowed inside an XML name. An empty result means the
     attribute must be discarded.
     """
-    filtered = ''.join(c for c in raw if _is_xml_name_char(c))
+    filtered = INVALID_ATTR_NAME_CHAR_RE.sub('', raw)
 
-    start = 0
-    while start < len(filtered) and not _is_xml_name_start_char(filtered[start]):
-        start += 1
+    start_match = XML_NAME_START_RE.search(filtered)
+    if start_match is None:
+        return ''
 
-    name = filtered[start:]
+    name = filtered[start_match.start():]
     return name if _is_valid_tag_name(name) else ''
 
 
@@ -1199,16 +1130,17 @@ def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
     return attrs
 
 
-def _fix_start_tag(full: str, self_close: bool) -> Tuple[str, Dict[str, str], str]:
+def _fix_start_tag(
+    full: str,
+    name: str,
+    self_close: bool
+) -> Tuple[Dict[str, str], str]:
     """
     Parse a raw start tag string and rebuild it as a well-formed tag with
     standardized attributes.
 
-    Returns (tag_name, fixed_attributes, fixed_tag_string).
+    Returns (fixed_attributes, fixed_tag_string).
     """
-    match = TAG_NAME_RE.match(full, 1)
-    name = match.group() if match else full[1:].strip()
-
     end = len(full) - 1 if full.endswith('>') else len(full)
 
     inner_end = end
@@ -1227,7 +1159,7 @@ def _fix_start_tag(full: str, self_close: bool) -> Tuple[str, Dict[str, str], st
         parts.append(f'{key}="{_escape_attr_value(value)}"')
     tag = '<' + ' '.join(parts) + ('/>' if self_close else '>')
 
-    return name, attrs, tag
+    return attrs, tag
 
 
 def _parse_xml_tag(
@@ -1293,26 +1225,39 @@ def _parse_xml_tag(
     if j < n and not (xml[j].isspace() or xml[j] in '>/'):
         return None
 
-    quote_char: Optional[str] = None
+    # Fast return for the most common attribute-less tags.
+    if j < n and xml[j] == '>':
+        return ('start', name, xml[i:j + 1], i, j + 1)
+    if xml.startswith('/>', j):
+        return ('self_close', name, xml[i:j + 2], i, j + 2)
+
     while j < n:
         c = xml[j]
 
-        if quote_char is not None:
-            if c == quote_char:
-                quote_char = None
-            elif c == '>':
-                # '>' inside an open quote: it ends the tag only when no closing
-                # quote shows up before the next '<' (unclosed attribute quote)
-                nxt_lt = xml.find('<', j + 1)
-                region_end = n if nxt_lt == -1 else nxt_lt
-                if xml.find(quote_char, j + 1, region_end) == -1:
-                    return ('start', name, xml[i:j + 1], i, j + 1)
-            j += 1
+        if c == '"' or c == "'":
+            close_quote = xml.find(c, j + 1)
+
+            if close_quote == -1:
+                # Unterminated quote: the tag ends at the first '>'; with no
+                # '>' it extends to the end of the string.
+                gt = xml.find('>', j + 1)
+                if gt == -1:
+                    return ('start', name, xml[i:], i, n)
+                return ('start', name, xml[i:gt + 1], i, gt + 1)
+
+            # A '>' inside the quotes ends the tag early only when no closing
+            # quote appears before the next '<' (unclosed attribute quote);
+            # only the first '>' before the closing quote can trigger this.
+            gt = xml.find('>', j + 1, close_quote)
+            if gt != -1:
+                next_lt = xml.find('<', gt + 1)
+                if next_lt != -1 and next_lt < close_quote:
+                    return ('start', name, xml[i:gt + 1], i, gt + 1)
+
+            j = close_quote + 1
             continue
 
-        if c == '"' or c == "'":
-            quote_char = c
-        elif c == '>':
+        if c == '>':
             full_tag = xml[i:j + 1]
             k = j - 1
             while k > i and xml[k].isspace():
@@ -1320,18 +1265,16 @@ def _parse_xml_tag(
             if k > i and xml[k] == '/':
                 return ('self_close', name, full_tag, i, j + 1)
             return ('start', name, full_tag, i, j + 1)
-        elif c.isspace() or c in '=/':
-            pass
-        elif _is_xml_name_char(c):
-            pass
-        else:
+
+        if c.isspace() or c in '=/':
+            j += 1
+            continue
+
+        # Skip a whole run of legal name chars instead of testing each one.
+        name_run = TAG_NAME_CHAR_RUN_RE.match(xml, j)
+        if name_run is None:
             return None
-
-        j += 1
-
-    if quote_char is not None:
-        # Unterminated attribute quote at EOF: the tag extends to the end
-        return ('start', name, xml[i:], i, n)
+        j = name_run.end()
 
     return None
 
