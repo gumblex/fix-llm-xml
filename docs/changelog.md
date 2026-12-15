@@ -1,3 +1,12 @@
+## 1.4
+
+* 移除 `lxml` 与 `xmltodict` 依赖，改用基于标准库 `xml.parsers.expat` 的内置安全解析器：禁用实体声明与外部实体，不解析 namespace，`ns:tag` 原样作为标签名。
+* `parse_xml` 采用双路径解析：合法 XML 直接快速解析，失败时自动修复后解析；`text_tags` 中的标签若包含子元素，直接从原始输入提取内容子串，保证文本完整。
+* `parse_xml` 选项显式化：`strip_whitespace`、`process_comments`、`force_list`、`force_cdata`、`attr_prefix`、`cdata_key`、`comment_key`，不再透传第三方解析器参数。
+* `get_xml_tag_text` 新增 `cdata_key`、`list_sep` 参数；列表值递归提取各项文本，过滤空串后用 `list_sep` 连接。
+* `fix_xml_with_text_tags` 拆分为 `build_xml_tree`（建树）与 `serialize_xml_tree`（序列化）两个公开函数，原函数保留为组合入口，行为不变。
+* 纯文本标签内容中的 CDATA 块仅当以严格 `<![CDATA[` 开始、且在本标签闭合前存在严格 `]]>` 结束标记时整块识别；变体写法按普通文本处理。
+
 ## 1.3
 
 * 在纯文本标签内的 CDATA 内部的同名标签仍作为文本：CDATA 段在**扫描层面**保护内部文本，在**输出层面**仍是普通文本。

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fix-llm-xml"
-version = "1.3"
+version = "1.4"
 authors = [
   { name="Dingyuan Wang", email="abcdoyle888@gmail.com" },
 ]
@@ -21,10 +21,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries",
     "Topic :: Text Processing :: Markup :: XML"
 ]
-dependencies = [
-    "lxml",
-    "xmltodict>=1.0.4",
-]
+dependencies = []
 
 [project.optional-dependencies]
 test = [

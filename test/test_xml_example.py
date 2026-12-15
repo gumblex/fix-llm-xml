@@ -2,6 +2,7 @@ import html
 import pathlib
 import unittest
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import fix_llm_xml
 
 
@@ -310,6 +311,57 @@ class TestParseXML(unittest.TestCase):
             "&gt;",
         )
 
+    def test_fast_path_text_tag_takes_raw_substring(self):
+        """Well-formed text-tag content comes from the raw source substring:
+        CDATA sections keep their markers, other entities decode exactly once."""
+        xml = "<A><code><![CDATA[a & b]]> &amp; <inner>x</inner></code></A>"
+        result = fix_llm_xml.parse_xml(xml, "A", text_tags=["code"])
+        self.assertIsNotNone(result)
+        self.assertEqual(
+            fix_llm_xml.get_xml_tag_text(result["A"]["code"]),
+            "<![CDATA[a & b]]> & <inner>x</inner>",
+        )
+
+    def test_fast_path_text_tag_strip_whitespace(self):
+        """strip_whitespace applies to the raw substring of a text tag."""
+        xml = "<A><code>  <inner>x</inner>  </code></A>"
+        result = fix_llm_xml.parse_xml(xml, "A", text_tags=["code"], strip_whitespace=False)
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(result["A"]["code"]), "  <inner>x</inner>  ")
+        result = fix_llm_xml.parse_xml(xml, "A", text_tags=["code"])
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(result["A"]["code"]), "<inner>x</inner>")
+
+    def test_force_cdata_true_wraps_all_text(self):
+        """force_cdata=True emits text as {cdata_key: text} for every tag."""
+        xml = "<root><a>text</a><b>other</b></root>"
+        result = fix_llm_xml.parse_xml(xml, "root", force_cdata=True)
+        self.assertEqual(result, {"root": {"a": {"#text": "text"}, "b": {"#text": "other"}}})
+
+    def test_force_cdata_tag_list_only_wraps_listed_tags(self):
+        """A tag-name list limits the cdata wrapping to the listed tags."""
+        xml = "<root><a>text</a><b>other</b></root>"
+        result = fix_llm_xml.parse_xml(xml, "root", force_cdata=["a"])
+        self.assertEqual(result, {"root": {"a": {"#text": "text"}, "b": "other"}})
+
+    def test_force_cdata_leaves_empty_elements_none(self):
+        """Elements without text stay None even under force_cdata=True."""
+        xml = "<root><a></a></root>"
+        result = fix_llm_xml.parse_xml(xml, "root", force_cdata=True)
+        self.assertEqual(result, {"root": {"a": None}})
+
+    def test_parse_xml_undefined_entity_not_expanded(self):
+        """Entity declarations never take effect: strict parsing refuses them
+        and the repair path keeps the reference unexpanded."""
+        xml = '<!DOCTYPE root [<!ENTITY foo "expansion">]><root>&foo;</root>'
+        result = fix_llm_xml.parse_xml(xml, "root")
+        self.assertIsNotNone(result)
+        self.assertEqual(result, {"root": "&foo;"})
+
+    def test_parse_with_expat_rejects_entity_declaration(self):
+        """The strict parser refuses DTD entity declarations."""
+        source = b'<!DOCTYPE root [<!ENTITY foo "x">]><root>&foo;</root>'
+        with self.assertRaises(expat.ExpatError):
+            fix_llm_xml._parse_with_expat(source)
+
 
 class TestGetXmlTagText(unittest.TestCase):
     """Test cases for get_xml_tag_text function"""
@@ -322,15 +374,37 @@ class TestGetXmlTagText(unittest.TestCase):
         """String input is returned directly"""
         self.assertEqual(fix_llm_xml.get_xml_tag_text("test content"), "test content")
 
-    def test_list_takes_first_element(self):
-        """List input takes first element and processes it"""
-        self.assertEqual(fix_llm_xml.get_xml_tag_text(["first", "second"]), "first")
+    def test_list_items_joined_with_list_sep(self):
+        """List items are extracted recursively and joined with list_sep"""
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(["first", "second"]), "first\nsecond")
         self.assertEqual(fix_llm_xml.get_xml_tag_text([]), "")
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(["a", "b"], list_sep=" "), "a b")
+
+    def test_list_empty_items_are_filtered(self):
+        """Items whose extracted text is empty are dropped before joining"""
+        self.assertEqual(
+            fix_llm_xml.get_xml_tag_text(["", "kept", None, "", "tail"]),
+            "kept\ntail",
+        )
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(["", None, 123]), "")
+
+    def test_nested_list_items_are_flattened(self):
+        """Nested lists are processed recursively with the same rules"""
+        self.assertEqual(
+            fix_llm_xml.get_xml_tag_text([["a", ""], ["b"], "c"]),
+            "a\nb\nc",
+        )
 
     def test_dict_extracts_text_key(self):
         """Dict input extracts value from #text key"""
         self.assertEqual(fix_llm_xml.get_xml_tag_text({"#text": "text content", "@attr": "val"}), "text content")
         self.assertEqual(fix_llm_xml.get_xml_tag_text({"@attr": "val"}), "")
+
+    def test_custom_cdata_key(self):
+        """cdata_key selects the dict key holding the text content"""
+        value = {"#custom": "hello"}
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(value, cdata_key="#custom"), "hello")
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(value), "")
 
     def test_other_types_return_empty(self):
         """Non-supported types return empty string"""
@@ -1133,54 +1207,6 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
         self._assert_parseable(fixed)
         self.assertIn('&amp;foo;', fixed)
         self.assertEqual(self._text_of(fixed, 'B'), '&foo;')
-
-
-class TestParsedDictHasNestedTextTags(unittest.TestCase):
-    """Unit tests for _parsed_dict_has_nested_text_tags logic."""
-
-    def test_empty_text_tags(self):
-        parsed = {'root': {'code': {'child': 'value'}}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, set()))
-
-    def test_text_tag_string_value(self):
-        parsed = {'root': {'code': 'text'}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_empty(self):
-        parsed = {'root': {'code': None}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_dict_with_only_attrs_and_text(self):
-        parsed = {'root': {'code': {'@attr': '1', '#text': 'text'}}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_has_child_element(self):
-        parsed = {'root': {'code': {'child': 'value'}}}
-        self.assertTrue(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_list_with_child(self):
-        parsed = {'root': {'code': [{'child': 'value'}]}}
-        self.assertTrue(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_list_mixed_content(self):
-        parsed = {'root': {'code': [{'#text': 'a'}, {'child': 'b'}]}}
-        self.assertTrue(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_nested_text_tag_deep(self):
-        parsed = {'root': {'wrapper': {'code': {'child': 'value'}}}}
-        self.assertTrue(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_no_text_tag_in_parsed(self):
-        parsed = {'root': {'other': {'child': 'value'}}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
-
-    def test_text_tag_with_namespace(self):
-        parsed = {'root': {'ns:code': {'child': 'value'}}}
-        self.assertTrue(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'ns:code'}))
-
-    def test_text_tag_value_empty_list(self):
-        parsed = {'root': {'code': []}}
-        self.assertFalse(fix_llm_xml._parsed_dict_has_nested_text_tags(parsed, {'code'}))
 
 
 if __name__ == "__main__":

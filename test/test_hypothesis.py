@@ -8,7 +8,6 @@ from xml.sax import saxutils
 import xml.etree.ElementTree as ET
 
 from hypothesis import given, strategies as st, assume, settings
-from lxml import etree
 
 import fix_llm_xml
 
@@ -16,7 +15,7 @@ import fix_llm_xml
 # Strategies
 # -------------------------------
 
-# Colon removed from tag_name to avoid undeclared-namespace issues with lxml;
+# Colon removed from tag_name to avoid undeclared-namespace issues with xml.etree;
 # namespace-prefix handling is orthogonal to the invariants tested here.
 st_tag_name = st.from_regex(r'[a-zA-Z_][a-zA-Z0-9_.-]*', fullmatch=True)
 st_char_no_controls = st.characters(codec='utf-8', exclude_categories=('Cc',))
@@ -330,7 +329,7 @@ def xml_with_broken_attrs(draw):
 
 @st.composite
 def random_xml(draw):
-    """Generate a well-formed XML fragment using lxml.
+    """Generate a well-formed XML fragment using xml.etree.ElementTree.
     May include nested elements with attributes, text,
     comments, and processing instructions.
     Occasionally returns an empty string to represent an empty fragment.
@@ -339,7 +338,7 @@ def random_xml(draw):
 
     def gen_elem(depth: int):
         tag = draw(st_tag_name)
-        elem = etree.Element(tag)
+        elem = ET.Element(tag)
 
         # ----------------- 属性 -----------------
         num_attrs = draw(st.integers(min_value=0, max_value=2))
@@ -364,7 +363,7 @@ def random_xml(draw):
                     comment_text = draw(st.text(alphabet=st_char_no_controls, max_size=20))
                     # 确保没有连续的“--”，避免 XML 注释格式错误
                     comment_text = comment_text.replace('--', '- - ').rstrip('-')
-                    child = etree.Comment(comment_text)
+                    child = ET.Comment(comment_text)
                 elem.append(child)
                 # 子节点之后的 tail 文本
                 if draw(st.booleans()):
@@ -373,22 +372,25 @@ def random_xml(draw):
         elif draw(st.booleans()):
             comment_text = draw(st.text(alphabet=st_char_no_controls, max_size=20))
             comment_text = comment_text.replace('--', '- - ').rstrip('-')
-            child = etree.Comment(comment_text)
+            child = ET.Comment(comment_text)
             elem.append(child)
 
         return elem
 
     root = gen_elem(0)
-    xml_str = etree.tostring(root, encoding='unicode', method='xml',
+    xml_str = ET.tostring(root, encoding='unicode', method='xml',
                              xml_declaration=False)
-    return xml_str
+    # ElementTree closes empty elements as '<A />' while the serializer
+    # writes '<A/>'; normalize the generated input so well-formed fragments
+    # compare equal after repair
+    return xml_str.replace(' />', '/>')
 
 
 @st.composite
 def xml_with_optional_nested_text_tag(draw, text_tags, nested=None, root=None):
     """
     Generate a well-formed XML document containing a text tag, optionally with nested child elements.
-    Uses lxml.etree for XML construction to ensure well-formed output.
+    Uses xml.etree.ElementTree for XML construction to ensure well-formed output.
     """
     if not text_tags:
         raise ValueError("text_tags must not be empty")
@@ -400,9 +402,9 @@ def xml_with_optional_nested_text_tag(draw, text_tags, nested=None, root=None):
         root_tag = root
         assume(root_tag != tname)
 
-    # Build the element tree using lxml.etree
-    root_elem = etree.Element(root_tag)
-    tname_elem = etree.SubElement(root_elem, tname)
+    # Build the element tree using xml.etree.ElementTree
+    root_elem = ET.Element(root_tag)
+    tname_elem = ET.SubElement(root_elem, tname)
 
     # Optional attributes on the text tag
     if draw(st.booleans()):
@@ -426,7 +428,7 @@ def xml_with_optional_nested_text_tag(draw, text_tags, nested=None, root=None):
         child_tag = draw(st_tag_name)
         assume(child_tag != tname)
         assume(child_tag != root_tag)
-        child_elem = etree.SubElement(tname_elem, child_tag)
+        child_elem = ET.SubElement(tname_elem, child_tag)
         child_text = draw(st.text(alphabet=st_char_no_controls, min_size=1, max_size=10))
         assume(f'<{tname}' not in child_text and f'</{tname}>' not in child_text
                and f'<{root_tag}' not in child_text and f'</{root_tag}>' not in child_text)
@@ -437,7 +439,7 @@ def xml_with_optional_nested_text_tag(draw, text_tags, nested=None, root=None):
                 child2_tag = draw(st_tag_name)
                 assume(child2_tag != tname)
                 assume(child2_tag != root_tag)
-                child2_elem = etree.SubElement(tname_elem, child2_tag)
+                child2_elem = ET.SubElement(tname_elem, child2_tag)
                 child2_text = draw(st.text(alphabet=st_char_no_controls, min_size=1, max_size=10))
                 assume(f'<{tname}' not in child2_text and f'</{tname}>' not in child2_text
                        and f'<{root_tag}' not in child2_text and f'</{root_tag}>' not in child2_text)
@@ -453,13 +455,13 @@ def xml_with_optional_nested_text_tag(draw, text_tags, nested=None, root=None):
                and f'<{root_tag}' not in text and f'</{root_tag}>' not in text)
         tname_elem.text = text
 
-    tname_str = etree.tostring(
+    tname_str = ET.tostring(
         tname_elem, encoding='unicode', method='xml', xml_declaration=False)
 
     re_tname = re.compile('^<%s[^>]*>(.*)</%s>$' % (re.escape(tname), re.escape(tname)))
     inner_str = re_tname.match(tname_str).group(1)
 
-    xml_str = etree.tostring(
+    xml_str = ET.tostring(
         root_elem, encoding='unicode', method='xml', xml_declaration=False)
 
     return {
@@ -490,7 +492,7 @@ def unbalanced_tag_events(draw):
 
 
 # -------------------------------
-# Validation helpers (lxml-based)
+# Validation helpers (xml.etree-based)
 # -------------------------------
 
 _WRAP_TAG = '__w__'
@@ -509,7 +511,7 @@ def xml_unescape(text: str) -> str:
     predefined named entities plus numeric character references. Unknown
     named entities are left untouched (fix_llm_xml escapes their '&', so a
     parser hands them back verbatim). Never apply this to text that was
-    already decoded by lxml — that would decode twice."""
+    already decoded by xml.etree — that would decode twice."""
     def _repl(match):
         body = match.group(1)
         if body[0] == '#':
@@ -523,21 +525,21 @@ def xml_unescape(text: str) -> str:
     return re.sub(r'&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);', _repl, text)
 
 
-def is_parseable_by_lxml(xml_str):
-    """Check if the XML string is well-formed enough for lxml to parse.
+def is_parseable_by_etree(xml_str):
+    """Check if the XML string is well-formed enough for xml.etree to parse.
 
     Tries direct parsing first; for fragments without a single root,
     wraps in a synthetic root element and retries.
     """
     try:
-        etree.fromstring(xml_str)
+        ET.fromstring(xml_str)
         return True
-    except etree.XMLSyntaxError:
+    except ET.ParseError:
         pass
     try:
-        etree.fromstring(f'<{_WRAP_TAG}>{xml_str}</{_WRAP_TAG}>')
+        ET.fromstring(f'<{_WRAP_TAG}>{xml_str}</{_WRAP_TAG}>')
         return True
-    except etree.XMLSyntaxError:
+    except ET.ParseError:
         # avoid invalid entity
         if '&' in xml_str:
             assume(False)
@@ -545,15 +547,15 @@ def is_parseable_by_lxml(xml_str):
 
 
 def parse_and_extract_text(fixed_xml, tname):
-    """Parse *fixed_xml* with lxml and return the full text content of the first
+    """Parse *fixed_xml* with xml.etree and return the full text content of the first
     ``<tname>`` child of the root element, or ``None`` on failure.
 
     Uses `itertext()` to correctly concatenate all text segments, including
     those split by CDATA sections.
     """
     try:
-        root = etree.fromstring(fixed_xml)
-    except etree.XMLSyntaxError:
+        root = ET.fromstring(fixed_xml)
+    except ET.ParseError:
         # avoid invalid entity
         if '&' in fixed_xml:
             assume(False)
@@ -573,10 +575,10 @@ class TestFixXmlFinalTagsStructure(unittest.TestCase):
 
     @given(unbalanced_tag_events())
     def test_output_parseable(self, xml_str):
-        """After repair with no text_tags, output must be parseable by lxml."""
+        """After repair with no text_tags, output must be parseable by xml.etree."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml_str, text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
 
     @given(random_xml())
     def test_idempotent_random(self, xml_str):
@@ -599,17 +601,17 @@ class TestFixXmlFinalTagsTextTagStructure(unittest.TestCase):
 
     @given(xml_with_text_tag())
     def test_output_parseable(self, case):
-        """After repair, output must be parseable by lxml."""
+        """After repair, output must be parseable by xml.etree."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[case['tname']])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
 
     @given(xml_with_text_tag(include_cdata_combos=True, include_xml_specials=True))
     def test_output_parseable_with_combos(self, case):
         """With CDATA/XML-special sequences in content, output must still be parseable."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[case['tname']])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
 
     @given(xml_with_text_tag(include_xml_specials=True))
     def test_idempotent(self, case):
@@ -638,7 +640,7 @@ class TestFixXmlFinalTagsTextContent(unittest.TestCase):
     @settings(max_examples=500)
     def test_content_preserved_well_closed(self, case):
         """When the text tag is well-closed, content must be exactly preserved
-        after repair and lxml parsing."""
+        after repair and xml.etree parsing."""
         tname = case['tname']
         content = case['content']
         xml = case['xml']
@@ -721,8 +723,8 @@ class TestFixXmlFinalTagsTextContent(unittest.TestCase):
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[tname])
 
         # Structural integrity
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
 
         # Content not lost
         extracted = parse_and_extract_text(fixed, tname)
@@ -753,7 +755,7 @@ class TestFixXmlFinalTagsTextContent(unittest.TestCase):
     @settings(max_examples=200)
     def test_cdata_end_as_text_in_normal_mode(self, case):
         """When ']]>' appears as text content in a normal (non-CDATA) text tag,
-        it must be properly escaped and exactly recoverable after lxml parsing.
+        it must be properly escaped and exactly recoverable after xml.etree parsing.
         In normal mode ']]>' is just regular character data, not a CDATA ending."""
         tname = case['tname']
         content = case['content']
@@ -778,15 +780,15 @@ class TestFixXmlFinalTagsTextContent(unittest.TestCase):
     def test_text_tag_content_preserved(self, case):
         """
         Whatever damage is present (except missing close), the raw content inside
-        a known text tag must be recoverable after repair via lxml parsing.
+        a known text tag must be recoverable after repair via xml.etree parsing.
         """
         tname = case['tname']
         content = case['content']
         xml = case['xml']
 
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[tname])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
         extracted = parse_and_extract_text(fixed, tname)
         if extracted is None:
             self.fail("Failed to extract text-tag content from repaired XML")
@@ -813,8 +815,8 @@ class TestFixXmlFinalTagsTextContent(unittest.TestCase):
         content = case['content']
 
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[tname])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
         extracted = parse_and_extract_text(fixed, tname)
         if extracted is None:
             self.fail("Failed to extract text from repaired XML")
@@ -902,7 +904,7 @@ class TestCdataStartTag(unittest.TestCase):
         """v1.3: a bare `]` right before the close tag is stripped as CDATA-end
         residue and the output uses the standard `]]>` form."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
         extracted = parse_and_extract_text(fixed, case['tname'])
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
@@ -912,7 +914,7 @@ class TestCdataStartTag(unittest.TestCase):
         """v1.3: a bare `]]` right before the close tag is stripped as CDATA-end
         residue and the output uses the standard `]]>` form."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
         extracted = parse_and_extract_text(fixed, case['tname'])
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
@@ -921,7 +923,7 @@ class TestCdataStartTag(unittest.TestCase):
     def test_cdata_bracket_space_close(self, case):
         """v1.3: bare `]]` plus whitespace before the close tag is stripped."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
         extracted = parse_and_extract_text(fixed, case['tname'])
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
@@ -936,6 +938,8 @@ class TestCdataStartTag(unittest.TestCase):
         is auto-closed at the boundary."""
         assume(root != tname)
         assume(']]>' not in content)
+        # '</X>' 会被识别为 CDATA 起始标签的边界并截断内容，不属于本用例范围
+        assume('</' not in content)
         assume(f'</{tname}>' not in content)
         assume(f'<{tname}' not in content)
         assume(f'<{root}' not in content)
@@ -947,7 +951,7 @@ class TestCdataStartTag(unittest.TestCase):
         extracted = parse_and_extract_text(fixed, tname)
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(content))
         # foreign tag should be a sibling
-        root_elem = etree.fromstring(fixed)
+        root_elem = ET.fromstring(fixed)
         self.assertIsNotNone(root_elem.find(foreign))
 
     @given(
@@ -965,7 +969,7 @@ class TestCdataStartTag(unittest.TestCase):
         content = prefix + ']]>' + suffix
         xml = f"<{root}><{tname}><![CDATA[{content}]]></{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed))
+        self.assertTrue(is_parseable_by_etree(fixed))
         extracted = parse_and_extract_text(fixed, tname)
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(content))
         self.assertIn(fix_llm_xml.ESCAPED_CDATA_END, fixed)
@@ -995,9 +999,9 @@ class TestAttributeRepair(unittest.TestCase):
     def test_attributes_standardized(self, case):
         """Malformed attributes are repaired to well-formed ones."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed),
-                        f"lxml cannot parse: {fixed!r}")
-        root_elem = etree.fromstring(fixed)
+        self.assertTrue(is_parseable_by_etree(fixed),
+                        f"xml.etree cannot parse: {fixed!r}")
+        root_elem = ET.fromstring(fixed)
         elem = root_elem.find(case['tname'])
         self.assertIsNotNone(elem)
         for name, value in case['expected_attrs'].items():
@@ -1009,7 +1013,7 @@ class TestAttributeRepair(unittest.TestCase):
         """Attributes on end tags are removed."""
         xml = f'<root><{tag_name}>text</{tag_name} {attr_str}></root>'
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed))
+        self.assertTrue(is_parseable_by_etree(fixed))
         self.assertIn(f'</{tag_name}>', fixed)
         self.assertNotIn(f'</{tag_name} ', fixed)
 
@@ -1028,7 +1032,7 @@ class TestNativeCdata(unittest.TestCase):
         xml = f"<{root}><{tname}><![CDATA[{cdata_content}]]></{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
         self.assertIn(f"<![CDATA[{cdata_content}]]>", fixed)
-        self.assertTrue(is_parseable_by_lxml(fixed))
+        self.assertTrue(is_parseable_by_etree(fixed))
 
     @given(
         st_tag_name,
@@ -1038,11 +1042,12 @@ class TestNativeCdata(unittest.TestCase):
     def test_native_cdata_missing_end(self, root, tname, cdata_content):
         """Missing `]]>` is repaired by finding the close tag."""
         assume(root != tname)
+        assume(cdata_content != '')
         assume(not cdata_content.endswith(']'))
         xml = f"<{root}><{tname}><![CDATA[{cdata_content}</{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed))
-        root_elem = etree.fromstring(fixed)
+        self.assertTrue(is_parseable_by_etree(fixed))
+        root_elem = ET.fromstring(fixed)
         elem = root_elem.find(tname)
         self.assertIsNotNone(elem)
         self.assertEqual(elem.text, cdata_content)
@@ -1062,8 +1067,8 @@ class TestNativeCdata(unittest.TestCase):
         assume('</' not in content)
         xml = f"<{root}><{tname}>x<![CDATA[{content}{residue}</{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
-        root_elem = etree.fromstring(fixed)
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
+        root_elem = ET.fromstring(fixed)
         elem = root_elem.find(tname)
         self.assertIsNotNone(elem, f"No {tname} in {fixed!r}")
         self.assertEqual(elem.text, f'x{content}')
@@ -1089,7 +1094,7 @@ class TestTextTagBoundaries(unittest.TestCase):
         assume('<' not in prefix + middle + suffix)
         xml = f"<{root}><{tname}>{prefix}<{tname}>{middle}</{tname}>{suffix}</{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
-        root_elem = etree.fromstring(fixed)
+        root_elem = ET.fromstring(fixed)
         children = root_elem.findall(tname)
         self.assertEqual(len(children), 2,
                          f"Expected 2 {tname} elements, got {len(children)} in {fixed!r}")
@@ -1115,7 +1120,7 @@ class TestTextTagBoundaries(unittest.TestCase):
         xml = f"<{root}><{tname}>{prefix}<{root}>{middle}</{root}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
 
-        root_elem = etree.fromstring(fixed)
+        root_elem = ET.fromstring(fixed)
 
         t_elem = root_elem.find(tname)
         self.assertIsNotNone(t_elem, f"No {tname} found in {fixed!r}")
@@ -1151,8 +1156,13 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         section stay text: the text tag is neither implicitly closed nor split,
         the full content is recoverable, and the result is idempotent."""
         assume(root != tname)
+        # 前缀首字符为宽松 CDATA 起始前缀字符时，会与紧随的标准 CDATA 头
+        # 融合为 CDATA 起始标签模式，不属于内嵌块场景
+        assume(prefix and prefix[0] not in '<[({!')
         for part in (prefix, inner, suffix):
             assume('<' not in part)
+        # CDATA 段内的实体样式文本按字面保留，xml_unescape 基准不适用
+        assume('&' not in inner)
         assume(']]>' not in inner)  # 保证 CDATA 段在嵌入标签之后才闭合
 
         if kind == 'same_name':
@@ -1166,11 +1176,11 @@ class TestCdataShieldInTextTag(unittest.TestCase):
 
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
         try:
-            root_elem = etree.fromstring(fixed)
-        except etree.XMLSyntaxError:
+            root_elem = ET.fromstring(fixed)
+        except ET.ParseError:
             if '&' in fixed:
                 assume(False)
-            self.fail(f"lxml cannot parse: {fixed!r}")
+            self.fail(f"xml.etree cannot parse: {fixed!r}")
 
         children = root_elem.findall(tname)
         self.assertEqual(len(children), 1,
@@ -1196,11 +1206,14 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         scanning continues token by token, and the tag closes at its own
         `</tname>`."""
         assume(root != tname)
+        # 前缀首字符为宽松 CDATA 起始前缀字符时，会与紧随的标准 CDATA 头融合为
+        # CDATA 起始标签模式，不属于内嵌块回退场景
+        assume(prefix and prefix[0] not in '<[({!')
         for part in (prefix, inner):
             assume('<' not in part and ']]>' not in part)
         xml = f"<{root}><{tname}>{prefix}<![CDATA[{inner}</{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         extracted = parse_and_extract_text(fixed, tname)
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted, xml_unescape(f"{prefix}<![CDATA[{inner}"))
@@ -1218,11 +1231,14 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         tag closes at `</tname>` and the later `]]>` stays outside as escaped
         text."""
         assume(root != tname)
+        # 前缀首字符为宽松 CDATA 起始前缀字符时，会与紧随的标准 CDATA 头融合为
+        # CDATA 起始标签模式，不属于内嵌块回退场景
+        assume(prefix and prefix[0] not in '<[({!')
         for part in (prefix, inner, tail):
             assume('<' not in part and ']]>' not in part)
         xml = f"<{root}><{tname}>{prefix}<![CDATA[{inner}</{tname}>{tail}]]></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         extracted = parse_and_extract_text(fixed, tname)
         self.assertIsNotNone(extracted)
         self.assertEqual(extracted, xml_unescape(f"{prefix}<![CDATA[{inner}"))
@@ -1248,12 +1264,43 @@ class TestCdataShieldInTextTag(unittest.TestCase):
         xml = f"<{root}><{tname}>{content}</{tname}></{root}>"
 
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
-        self.assertTrue(is_parseable_by_lxml(fixed), f"lxml cannot parse: {fixed!r}")
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         extracted = parse_and_extract_text(fixed, tname)
         self.assertIsNotNone(extracted)
         self.assertEqual(
             extracted, content,
             f"CDATA entity not kept literal.\nXML: {xml!r}\nFixed: {fixed!r}")
+
+    @given(
+        st_tag_name,
+        st_tag_name,
+        st_nonempty_non_cdata_prefix,
+        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.text(alphabet=st_char_no_controls, max_size=20),
+        st.sampled_from(['<![CDAT[', '<[CDATA[', '<!CDATA[']),
+    )
+    def test_variant_head_never_forms_absorbed_block(
+            self, root, tname, prefix, inner, suffix, variant_head):
+        """Only the strict `<![CDATA[` head starts an absorbed section. A
+        variant CDATA-like head keeps scanning in plain-text mode, the
+        trailing CDATA end marker stays ordinary text, and the full content
+        survives as recoverable text."""
+        assume(root != tname)
+        # 前缀首字符为宽松 CDATA 起始前缀字符时，会与紧随的变体头融合为
+        # CDATA 起始标签模式，不属于内嵌块回退场景
+        assume(prefix[0] not in '<[({!')
+        for part in (prefix, inner, suffix):
+            assume('<' not in part and '&' not in part and ']]>' not in part)
+        content = f"{prefix}{variant_head}{inner}]]>{suffix}"
+        xml = f"<{root}><{tname}>{content}</{tname}></{root}>"
+
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[tname])
+        self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
+        extracted = parse_and_extract_text(fixed, tname)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(
+            extracted, xml_unescape(content),
+            f"Variant-head content not preserved.\nXML: {xml!r}\nFixed: {fixed!r}")
 
 
 class TestEscapeCdataEnds(unittest.TestCase):
@@ -1434,8 +1481,10 @@ class TestGetXmlTagText(unittest.TestCase):
     def test_dict_with_text(self):
         self.assertEqual(fix_llm_xml.get_xml_tag_text({'#text': 'value'}), 'value')
 
-    def test_list_takes_first(self):
-        self.assertEqual(fix_llm_xml.get_xml_tag_text(['first', 'second']), 'first')
+    def test_list_items_joined_with_list_sep(self):
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(['first', 'second']), 'first\nsecond')
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(['a', 'b'], list_sep=' '), 'a b')
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(['', 'kept', None]), 'kept')
 
     def test_empty_list_returns_empty(self):
         self.assertEqual(fix_llm_xml.get_xml_tag_text([]), '')

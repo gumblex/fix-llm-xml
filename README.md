@@ -23,7 +23,7 @@ Validated by **over 100 random tests** and numerous real-world scenarios, it eas
 - 🧷 **Automatic Attribute Repair** – Completes unclosed quotes, adds quotes to unquoted attribute values, escapes special characters in attribute values, and removes duplicate attributes.
 - 🌍 **Namespace Support** – Supports tags with namespace prefixes (e.g. `ns:code`).
 - 🧪 **Comprehensively Tested** – Combines traditional unit testing with property-based random testing to cover a wide range of extreme and corrupted input scenarios.
-- 📁 **Minimal Dependencies** – Only depends on `lxml` and `xmltodict`, suitable for production environments.
+- 📁 **Zero Dependencies** – Built entirely on the Python standard library (`xml.parsers.expat`), suitable for production environments.
 
 ## Installation
 
@@ -45,7 +45,7 @@ Some irrelevant prefix text
 </result>
 ```
 
-Use `fix_llm_xml.parse_xml` to parse it in one click, outputting a dictionary in xmltodict format:
+Use `fix_llm_xml.parse_xml` to parse it in one click, outputting a Python dictionary:
 
 ```python
 from fix_llm_xml import parse_xml
@@ -69,21 +69,26 @@ In this example, the `answer` tag is treated as a plaintext tag and its content 
 
 ## API Reference
 
-### `parse_xml(s, root, text_tags=None, **kwargs)`
+### `parse_xml(s, root, text_tags=None, strip_whitespace=True, process_comments=False, force_list=None, force_cdata=False, attr_prefix='@', cdata_key='#text', comment_key='#comment')`
 
-All-in-one function to extract, repair, and parse XML from messy strings into Python dictionaries (**xmltodict** format).
-Internally, it first calls `find_xml_document` and attempts direct parsing. If abnormal nesting is detected in `text_tags` or direct parsing fails, it invokes `fix_xml_with_text_tags` to repair the content before re-parsing.
+All-in-one function to extract, repair, and parse XML from messy strings into Python dictionaries.
+Internally, it first calls `find_xml_document`, then parses directly with the built-in secure parser (based on `xml.parsers.expat`; entity declarations and external entities are disabled, and namespace prefixes are kept as-is in tag names, e.g. `ns:code`). If direct parsing fails, it repairs the content with `fix_xml_with_text_tags` and converts the repaired tree into a dictionary.
+When a tag listed in `text_tags` contains child elements, its text is taken directly from the original input substring, guaranteeing full content integrity.
 
 **Parameters**:
 - `s` (str): Original input string.
 - `root` (str): Expected root tag name.
 - `text_tags` (Optional[List[str]]): List of known tags that **contain only plaintext content**, passed to `fix_xml_with_text_tags`.
-- `**kwargs`: Additional parameters passed to `xmltodict.parse`, common options include:
-  - `force_list` (List[str]): Force specified tags to always be parsed as lists (even if only one instance exists).
-  - `strip_whitespace` (bool): Default `True`, whether to strip leading/trailing whitespace from text values.
+- `strip_whitespace` (bool): Default `True`, whether to strip leading/trailing whitespace from text values.
+- `process_comments` (bool): Default `False`. If `True`, comments are included in the output under `comment_key`.
+- `force_list` (Optional[List[str]]): Force specified tags to always be parsed as lists (even if only one instance exists).
+- `force_cdata` (Union[bool, List[str]]): Default `False`. If `True`, all elements with text content are output as `{cdata_key: text}`; if a list of tag names, only those tags are affected.
+- `attr_prefix` (str): Default `'@'`, prefix for attribute keys.
+- `cdata_key` (str): Default `'#text'`, key for text content.
+- `comment_key` (str): Default `'#comment'`, key for comments.
 
 **Return Value**:
-- `Optional[Dict]`: Parsed dictionary; returns `None` if all repair attempts fail.
+- `Optional[Dict]`: Parsed dictionary; returns `None` if the expected root document cannot be extracted or does not resolve to a single root element.
 
 **Example**:
 ```python
@@ -135,19 +140,21 @@ find_xml_document(s, "root", with_tag=True)  # Returns "<root>Core content</root
 ```
 
 
-### `get_xml_tag_text(value)`
+### `get_xml_tag_text(value, cdata_key='#text', list_sep='\n')`
 
-Safely extracts text content inside tags from `xmltodict` parsing results. Handles all possible return value formats (strings, dictionaries, lists, etc.).
+Safely extracts text content inside tags from `parse_xml` results. Handles all possible return value formats (strings, dictionaries, lists, etc.).
 
 **Parameters**:
 - `value`: Value corresponding to a tag from the `parse_xml` result dictionary.
+- `cdata_key` (str): Default `'#text'`, key used to read text from dictionary values.
+- `list_sep` (str): Default `'\n'`, separator used to join texts extracted from list items.
 
 **Return Value**:
 - `str`: Extracted text;
   - If value is `None` → returns `''`;
   - If it is a string → returns directly;
-  - If it is a dictionary with `#text` key → returns value of `#text`;
-  - If it is a list → takes first element and processes recursively;
+  - If it is a dictionary → returns the value of `cdata_key` (`''` if the key is absent);
+  - If it is a list → recursively extracts text from each item, drops empty results, and joins the rest with `list_sep` (`''` if all results are empty);
   - Other cases → returns `''`.
 
 **Example**:
@@ -159,8 +166,8 @@ get_xml_tag_text(parsed['tag'])  # Returns 'hello'
 
 ### `fix_xml_with_text_tags(xml, text_tags=())`
 
-Repairs corrupted XML strings to make them structurally valid and processable by lenient XML parsers (such as lxml).
-For example, if downstream users do not want to use xmltodict, they can directly call this function for repair.
+Repairs corrupted XML strings to make them structurally valid and processable by standard XML parsers.
+For example, if downstream users want to use a different XML parser, they can directly call this function for repair.
 
 **Parameters**:
 - `xml` (str): XML string to be repaired.
@@ -176,7 +183,7 @@ For example, if downstream users do not want to use xmltodict, they can directly
 - For any tag that is immediately followed by a standard or malformed CDATA opening prefix: its content is processed as CDATA regardless of whether it is listed in `text_tags`. Output is standardized as proper CDATA sections, internal `]]>` sequences are safely escaped, and valid or suspected CDATA end markers are properly cleaned.
 - Valid native CDATA sections inside regular structural tags are preserved unchanged.
 - Valid same-name nested tag structures are kept as-is; for same-name structures caused by missing closing tags, they are adjusted to parallel nodes as much as possible to avoid content loss.
-- The output is syntactically well-formed XML, does not support advanced XML features, and can be passed to a lenient parser for further processing.
+- The output is syntactically well-formed XML, does not support advanced XML features, and can be passed to any standard XML parser for further processing.
 
 **Example**:
 ```python

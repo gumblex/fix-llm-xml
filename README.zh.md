@@ -21,7 +21,7 @@
 - 🧷 **属性自动修复** – 补全未闭合引号、为无引号属性值加引号、转义属性值特殊字符、删除重复属性。
 - 🌍 **命名空间支持** – 支持带有命名空间前缀的标签（如 `ns:code`）。
 - 🧪 **经过全面测试** – 结合传统单元测试与基于属性的随机测试，覆盖多种极端和损坏输入。
-- 📁 **依赖精简** – 仅依赖 `lxml` 与 `xmltodict`，适合生产环境。
+- 📁 **零第三方依赖** – 仅使用 Python 标准库（`xml.parsers.expat`），适合生产环境。
 
 ## 安装
 
@@ -43,7 +43,7 @@ pip install fix-llm-xml
 </result>
 ```
 
-用 `fix_llm_xml.parse_xml` 可以一键解析，输出 xmltodict 格式的字典：
+用 `fix_llm_xml.parse_xml` 可以一键解析，输出 Python 字典：
 
 ```python
 from fix_llm_xml import parse_xml
@@ -67,21 +67,26 @@ print(parsed)
 
 ## API 参考
 
-### `parse_xml(s, root, text_tags=None, **kwargs)`
+### `parse_xml(s, root, text_tags=None, strip_whitespace=True, process_comments=False, force_list=None, force_cdata=False, attr_prefix='@', cdata_key='#text', comment_key='#comment')`
 
-从杂乱字符串中提取、修复并解析 XML 为 Python 字典（**xmltodict** 格式）的一体化函数。
-内部会先调用 `find_xml_document` 并尝试直接解析；如果 `text_tags` 中出现异常嵌套或直接解析失败，则调用 `fix_xml_with_text_tags` 修复后再解析。
+从杂乱字符串中提取、修复并解析 XML 为 Python 字典的一体化函数。
+内部会先调用 `find_xml_document`，再用内置安全解析器（基于 `xml.parsers.expat`，禁用实体声明与外部实体，命名空间前缀按原样保留在标签名中，如 `ns:code`）尝试直接解析；直接解析失败时，调用 `fix_xml_with_text_tags` 修复，并将修复后的语法树转换为字典。
+`text_tags` 中的标签若包含子元素，其文本直接取自原始输入的子串，保证内容完整。
 
 **参数**：
 - `s` (str): 输入的原始字符串。
 - `root` (str): 期望的根标签名称。
 - `text_tags` (Optional[List[str]]): 已知的**只包含纯文本**的标签列表，传递给 `fix_xml_with_text_tags`。
-- `**kwargs`: 其他传递给 `xmltodict.parse` 的参数，常用选项如：
-  - `force_list` (List[str]): 强制某些标签总是解析为列表（即使只有一个实例）。
-  - `strip_whitespace` (bool): 默认 `True`，是否去除文本值首尾空白。
+- `strip_whitespace` (bool): 默认 `True`，是否去除文本值首尾空白。
+- `process_comments` (bool): 默认 `False`。为 `True` 时，注释写入 `comment_key` 对应的键。
+- `force_list` (Optional[List[str]]): 强制某些标签总是解析为列表（即使只有一个实例）。
+- `force_cdata` (Union[bool, List[str]]): 默认 `False`。为 `True` 时，所有含文本的元素输出为 `{cdata_key: text}`；为标签名列表时仅对列表中的标签生效。
+- `attr_prefix` (str): 默认 `'@'`，属性键前缀。
+- `cdata_key` (str): 默认 `'#text'`，文本内容键名。
+- `comment_key` (str): 默认 `'#comment'`，注释键名。
 
 **返回值**：
-- `Optional[Dict]`：解析后的字典；若所有修复尝试均失败则返回 `None`。
+- `Optional[Dict]`：解析后的字典；若无法提取到期望的根文档，或结果不是单一根元素，则返回 `None`。
 
 **示例**：
 ```python
@@ -133,19 +138,21 @@ find_xml_document(s, "root", with_tag=True)  # 返回 "<root>核心内容</root>
 ```
 
 
-### `get_xml_tag_text(value)`
+### `get_xml_tag_text(value, cdata_key='#text', list_sep='\n')`
 
-安全地从 `xmltodict` 解析结果中提取标签内的文本内容。可以处理各种可能的返回值格式（字符串、字典、列表等）。
+安全地从 `parse_xml` 结果中提取标签内的文本内容。可以处理各种可能的返回值格式（字符串、字典、列表等）。
 
 **参数**：
 - `value`：来自 `parse_xml` 结果字典中某个标签对应的值。
+- `cdata_key` (str)：默认 `'#text'`，从字典值中读取文本所用的键名。
+- `list_sep` (str)：默认 `'\n'`，连接列表各项文本所用的分隔符。
 
 **返回值**：
 - `str`：提取出的文本；
   - 若值为 `None` → 返回 `''`；
   - 若为字符串 → 直接返回；
-  - 若为字典且含 `#text` 键 → 返回 `#text` 的值；
-  - 若为列表 → 取第一个元素递归处理；
+  - 若为字典 → 返回 `cdata_key` 对应的值（键不存在时返回 `''`）；
+  - 若为列表 → 对各项递归提取文本，过滤空串后用 `list_sep` 连接（全部为空时返回 `''`）；
   - 其他情况 → 返回 `''`。
 
 **示例**：
@@ -157,8 +164,8 @@ get_xml_tag_text(parsed['tag'])  # 返回 'hello'
 
 ### `fix_xml_with_text_tags(xml, text_tags=())`
 
-修复损坏的 XML 字符串，使其成为结构合法、可被宽松 XML 解析器（如 lxml）处理的形式。
-例如下游用户不想使用 xmltodict，则可以直接调用该函数修复。
+修复损坏的 XML 字符串，使其成为结构合法、可被标准 XML 解析器处理的形式。
+例如下游用户希望使用其他 XML 解析器，则可以直接调用该函数修复。
 
 **参数**：
 - `xml` (str): 待修复的 XML 字符串。
@@ -174,7 +181,7 @@ get_xml_tag_text(parsed['tag'])  # 返回 'hello'
 - 对开始标签后紧跟标准或错误 CDATA 起始前缀的标签：无论是否在 `text_tags` 中，都按 CDATA 内容处理；输出统一为标准 CDATA 段，内部 `]]>` 安全转义，清理正确或疑似 CDATA 结束符。
 - 普通结构标签内的合法原生 CDATA 段保持不变。
 - 合法的同名嵌套保持原样；缺失闭合导致的同名结构会尽量调整为并列节点，避免内容丢失。
-- 输出为语法良构的 XML，不支持高级 XML 功能，修复后的 XML 可交给宽松解析器继续处理。
+- 输出为语法良构的 XML，不支持高级 XML 功能，修复后的 XML 可交给任意标准 XML 解析器继续处理。
 
 **示例**：
 ```python
