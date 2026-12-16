@@ -299,7 +299,7 @@ return DictConverter(
 
 ### 9.3 CDATA 起始标签与原生 CDATA
 
-开始标签后紧跟标准或兼容 CDATA 起始前缀时，节点使用 `RepairMode.CDATA`，并按 CDATA 起始标签的关闭优先级消费内容。结构内容中的标准原生 CDATA 块保存为 `RepairTextKind.CDATA`。
+开始标签后紧跟标准或白名单内的兼容 CDATA 起始前缀时，节点使用 `RepairMode.CDATA`，并按 CDATA 起始标签的关闭优先级消费内容。结构内容中的标准原生 CDATA 块保存为 `RepairTextKind.CDATA`。
 
 CDATA 内容不做实体解码。序列化时，内部的 CDATA 结束序列被安全拆分；归一化时，CDATA 内容保持字面。
 

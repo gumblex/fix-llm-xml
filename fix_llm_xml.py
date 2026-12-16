@@ -9,7 +9,7 @@ LLM output scenarios.
 import re
 import enum
 from typing import (
-    Any, Dict, List, Optional,
+    Any, Dict, List, Optional, Tuple,
     Set, Union, NamedTuple,
 )
 from bisect import bisect_right
@@ -28,14 +28,14 @@ CDATA_END = ']]>'
 ESCAPED_CDATA_END = ']]]]><![CDATA[>'
 
 # XML name character classes (start char / name char), shared by the name regexes
-_XML_NAME_START_CLASS = (
+XML_NAME_START_CLASS = (
     r':A-Z_a-z'
     r'\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF'
     r'\u0370-\u037D\u037F-\u1FFF\u200C-\u200D\u2070-\u218F'
     r'\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD'
     r'\U00010000-\U000EFFFF'
 )
-_XML_NAME_CHAR_CLASS = (
+XML_NAME_CHAR_CLASS = (
     r':A-Z_a-z0-9.\-'
     r'\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF'
     r'\u0300-\u036F\u0370-\u037D\u037F-\u1FFF'
@@ -45,17 +45,27 @@ _XML_NAME_CHAR_CLASS = (
 )
 # Regex for valid XML tag names (supports namespace prefixes like `ns:tag`)
 TAG_NAME_RE = re.compile(
-    '[' + _XML_NAME_START_CLASS + ']'
-    '[' + _XML_NAME_CHAR_CLASS + ']*'
+    '[' + XML_NAME_START_CLASS + ']'
+    '[' + XML_NAME_CHAR_CLASS + ']*'
 )
 # A run of XML name chars, used to skip whole attribute tokens at once
-TAG_NAME_CHAR_RUN_RE = re.compile('[' + _XML_NAME_CHAR_CLASS + ']+')
-XML_NAME_START_RE = re.compile('[' + _XML_NAME_START_CLASS + ']')
-INVALID_ATTR_NAME_CHAR_RE = re.compile('[^' + _XML_NAME_CHAR_CLASS + ']+')
+TAG_NAME_CHAR_RUN_RE = re.compile('[' + XML_NAME_CHAR_CLASS + ']+')
+XML_NAME_START_RE = re.compile('[' + XML_NAME_START_CLASS + ']')
+INVALID_ATTR_NAME_CHAR_RE = re.compile('[^' + XML_NAME_CHAR_CLASS + ']+')
+# Quote classes for attribute values: the ASCII double quote and the fullwidth
+# left/right double quotes form one class, the ASCII single quote and the
+# fullwidth left/right single quotes form the other. Within a class any quote
+# may open a value and any other quote of the same class closes it. Fullwidth
+# quotes never act as delimiters during tag scanning.
+_DOUBLE_QUOTE_CLASS = '"“”'
+_SINGLE_QUOTE_CLASS = "'‘’"
+_ALL_QUOTE_CHARS = _DOUBLE_QUOTE_CLASS + _SINGLE_QUOTE_CLASS
+_DOUBLE_QUOTE_RE = re.compile('["“”]')
+_SINGLE_QUOTE_RE = re.compile("['‘’]")
 # NCName classes and the QName built from them: at most one colon, and each
 # part must be a non-empty NCName
-_NCNAME_START_CLASS = _XML_NAME_START_CLASS.replace(':', '', 1)
-_NCNAME_CHAR_CLASS = _XML_NAME_CHAR_CLASS.replace(':', '', 1)
+_NCNAME_START_CLASS = XML_NAME_START_CLASS.replace(':', '', 1)
+_NCNAME_CHAR_CLASS = XML_NAME_CHAR_CLASS.replace(':', '', 1)
 QNAME_RE = re.compile(
     '[' + _NCNAME_START_CLASS + ']'
     '[' + _NCNAME_CHAR_CLASS + ']*'
@@ -65,11 +75,20 @@ QNAME_RE = re.compile(
     '[' + _NCNAME_CHAR_CLASS + ']*'
     ')?'
 )
-# Compatible CDATA opening prefix, matched immediately after a start tag
-CDATA_PREFIX_RE = re.compile(r'(?:[<\[({!]{1,4}CDATA[\[({>]|<!\[CDATA)', re.IGNORECASE)
-# CDATA-like prefix matched at plain content positions. Unlike CDATA_PREFIX_RE it never
-# ends with '>', so legitimate tags such as <cdata> are never mistaken for a CDATA prefix.
-CDATA_TEXT_PREFIX_RE = re.compile(r'(?:[<\[({!]{1,4}CDATA[\[({]|<!\[CDATA)', re.IGNORECASE)
+# CDATA opening forms accepted right after a start tag.
+# Alternation order keeps the longer forms ahead of the bare prefix.
+CDATA_PREFIX_RE = re.compile(r'(?:<!\[CDATA\[|<!\[CDATA[>({]|<!\[CDATA)', re.IGNORECASE)
+# CDATA-like prefix matched at plain content positions. It accepts the same
+# forms as CDATA_PREFIX_RE except the one ending with '>', so legitimate tags
+# such as <cdata> are never mistaken for a CDATA prefix.
+CDATA_TEXT_PREFIX_RE = re.compile(r'(?:<!\[CDATA\[|<!\[CDATA[({]|<!\[CDATA)', re.IGNORECASE)
+# Standard CDATA end followed by optional whitespace at the region end
+CDATA_END_TAIL_RE = re.compile(r'\]\]>\s*\Z')
+# Trailing CDATA-end residue followed by optional whitespace at the region end
+TRAILING_CDATA_END_RE = re.compile(
+    r'(?:</CDATA>|\]\]>?|\]>)\s*\Z',
+    re.IGNORECASE,
+)
 # Entity tail shared by the valid-entity and invalid-ampersand regexes
 _XML_ENTITY_TAIL = r'(?:#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);'
 # Regex to detect valid XML entities (e.g. &lt;, &#160;, &#xA0;)
@@ -80,8 +99,9 @@ XML_ENTITY_REF_RE = re.compile(r'&(#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot
 PREDEFINED_ENTITIES = {'amp': '&', 'lt': '<', 'gt': '>', 'quot': '"', 'apos': "'"}
 # Ampersand that does not start a valid XML entity, i.e. one that must be escaped
 INVALID_XML_AMP_RE = re.compile('&(?!' + _XML_ENTITY_TAIL + ')')
-# Trailing "correct or wrongly written CDATA end" residue immediately before a closing tag
-TRAILING_CDATA_END_RE = re.compile(r'(?:</CDATA>|]]?|]]?\s*>>?)\s*$', re.IGNORECASE)
+# A closing tag name may swap hyphen and underscore spellings; matching tries
+# the exact name first, then this translated variant.
+CLOSE_NAME_VARIANT_TRANS = str.maketrans('-_', '_-')
 
 def _is_valid_tag_name(name: str) -> bool:
     """
@@ -130,12 +150,6 @@ class TokenScanResult(NamedTuple):
     tokens: List[Token]
     closes_of: Dict[str, List[int]]
     parsed_tags: Dict[int, ParsedTag]
-
-
-class CdataOpen(NamedTuple):
-    """A matched CDATA-like opening prefix and its end position."""
-    prefix: str
-    end: int
 
 
 class Comment(NamedTuple):
@@ -483,11 +497,11 @@ def _build_repair_tree(
 
         elif kind == 'start':
             attrs = _fix_start_tag(full, name, False)
-            cdata_match = _match_cdata_open(xml, e)
+            cdata_match = CDATA_PREFIX_RE.match(xml, e)
             if cdata_match is not None:
                 # A CDATA start tag is handled as text even when its name is
                 # not listed in text_tags.
-                _prefix, content_pos = cdata_match
+                content_pos = cdata_match.end()
                 mode = RepairMode.CDATA
             elif name in text_tags_set:
                 content_pos = e
@@ -1044,6 +1058,16 @@ def _handle_end_tag(
             match_idx = idx
             break
 
+    if match_idx is None:
+        # Retry with hyphen/underscore swapped before treating the closing
+        # tag as unmatched.
+        variant = name.translate(CLOSE_NAME_VARIANT_TRANS)
+        if variant != name:
+            for idx in range(len(stack) - 1, 0, -1):
+                if stack[idx].node.name == variant:
+                    match_idx = idx
+                    break
+
     is_abnormal_root_close = False
     if match_idx == 1:
         close_positions = closes_of.get(name)
@@ -1083,13 +1107,6 @@ def _handle_end_tag(
         auto_closed.add(stack.pop().node)
 
     return True
-
-
-def _match_cdata_open(xml: str, pos: int) -> Optional[CdataOpen]:
-    match = CDATA_PREFIX_RE.match(xml, pos)
-    if match:
-        return CdataOpen(match.group(), match.end())
-    return None
 
 
 def _consume_text_tag(
@@ -1263,10 +1280,43 @@ def _consume_cdata_start_tag(
     pos = frame.content_pos
     close_tag = f'</{tname}>'
     combo = CDATA_END + close_tag
+    close_tags = [close_tag]
+    variant_name = tname.translate(CLOSE_NAME_VARIANT_TRANS)
+    if variant_name != tname:
+        close_tags.append(f'</{variant_name}>')
+
+    # An exact standard CDATA end right before a same-name start tag, or a
+    # CDATA-end residue right before a variant close tag, closes the node
+    # early, so the earlier priorities must not look past that signal.
+    limit = n
+    combo_pos = xml.find(combo, pos)
+    ti = _next_token_index(tokens, pos)
+    while ti < len(tokens):
+        kind, name, s, e = tokens[ti]
+        if combo_pos != -1 and s >= combo_pos:
+            # A same-name start at or after an exact combination close
+            # lies beyond it, and the combination still closes the node
+            # first, so the limit does not need to shrink there.
+            break
+        if kind == 'start' and name == tname:
+            if CDATA_END_TAIL_RE.search(xml[pos:s]):
+                limit = s
+                break
+        ti += 1
+
+    if len(close_tags) > 1:
+        variant_tag = close_tags[1]
+        found = xml.find(variant_tag, pos, limit)
+        while found != -1:
+            if TRAILING_CDATA_END_RE.search(xml[pos:found]):
+                limit = found + len(variant_tag)
+                break
+            found = xml.find(variant_tag, found + len(variant_tag), limit)
 
     # CDATA may legally contain same-name and ancestor tags, so an exact
     # combination close must take priority over every boundary rule.
-    combo_pos = xml.find(combo, pos)
+    if combo_pos != -1 and combo_pos + len(combo) > limit:
+        combo_pos = -1
     if combo_pos != -1:
         _append_repair_text(
             node, xml[pos:combo_pos], RepairTextKind.CDATA
@@ -1277,20 +1327,26 @@ def _consume_cdata_start_tag(
     # normalized without consuming any later close candidate.
     search_pos = pos
     while True:
-        close_pos = xml.find(close_tag, search_pos)
+        close_pos = -1
+        close_len = 0
+        for tag in close_tags:
+            found = xml.find(tag, search_pos, limit)
+            if found != -1 and (close_pos == -1 or found < close_pos):
+                close_pos = found
+                close_len = len(tag)
         if close_pos == -1:
             break
 
-        match = TRAILING_CDATA_END_RE.search(xml, pos, close_pos)
-        if match:
+        residue_match = TRAILING_CDATA_END_RE.search(xml[pos:close_pos])
+        if residue_match:
             _append_repair_text(
                 node,
-                xml[pos:match.start()],
+                xml[pos:pos + residue_match.start()],
                 RepairTextKind.CDATA,
             )
-            return close_pos + len(close_tag)
+            return close_pos + close_len
 
-        search_pos = close_pos + len(close_tag)
+        search_pos = close_pos + close_len
 
     ti = _next_token_index(tokens, pos)
     content_end = n
@@ -1317,7 +1373,7 @@ def _consume_cdata_start_tag(
 
         elif kind == 'start':
             if name == tname:
-                boundary = True
+                boundary = bool(CDATA_END_TAIL_RE.search(xml[pos:s]))
             elif _is_ancestor_name(node, name):
                 boundary = True
             elif not _can_close_later(node, s, closes_of):
@@ -1508,12 +1564,89 @@ def _fix_comment(comment: str) -> str:
     return body
 
 
+def _find_closing_quote(inner: str, quote_pos: int, quote_re) -> int:
+    """
+    Find a valid closing quote candidate for the quoted value starting at
+    ``quote_pos``. Return its position, or -1 when none qualifies.
+    """
+    c = quote_pos + 1
+    while True:
+        m = quote_re.search(inner, c)
+        if m is None:
+            return -1
+        c = m.start()
+        candidate = inner[quote_pos + 1:c]
+        rest = inner[c + 1:]
+        rest_stripped = rest.strip()
+        value_ok = bool(candidate) or not rest_stripped or rest[0].isspace()
+        rest_ok = (not rest_stripped or rest[0].isspace()
+                   or rest[0] == '=')
+        if not rest_ok:
+            name_run = TAG_NAME_CHAR_RUN_RE.match(rest)
+            if name_run is not None:
+                after_name = rest[name_run.end():]
+                rest_ok = (not after_name or after_name[0].isspace()
+                           or after_name[0] == '=')
+        if value_ok and rest_ok:
+            return c
+        c += 1
+
+
+def _parse_attr_value(inner: str, value_pos: int) -> Tuple[str, int]:
+    """
+    Parse the attribute value after an '=' and return (value, next_pos).
+    """
+    n = len(inner)
+    q = value_pos
+    while q < n and inner[q].isspace():
+        q += 1
+    had_space = q > value_pos
+
+    if q < n and inner[q] in _ALL_QUOTE_CHARS:
+        quote_re = (_DOUBLE_QUOTE_RE
+                    if inner[q] in _DOUBLE_QUOTE_CLASS
+                    else _SINGLE_QUOTE_RE)
+        close = _find_closing_quote(inner, q, quote_re)
+        if close != -1:
+            # 如果 `=` 后出现空格，且引号片段后面紧跟 `=`，
+            # 那么这个引号片段更可能是下一个属性名（如 `A= "B"="x"`），
+            # 当前属性的值为空，而不是把引号片段当成值。
+            is_name_like = False
+            if had_space:
+                after = close + 1
+                while after < n and inner[after].isspace():
+                    after += 1
+                is_name_like = after < n and inner[after] == '='
+            if is_name_like:
+                return '', q
+            return inner[q + 1:close], close + 1
+        return inner[q + 1:], n
+
+    if q >= n:
+        return '', n
+
+    token_end = q
+    while token_end < n and not inner[token_end].isspace():
+        token_end += 1
+    token = inner[q:token_end]
+    if had_space and '=' in token:
+        # 形如 `A= A=""`：A 是空值，后面的 A="" 是下一个属性。
+        return '', q
+    return token, token_end
+
+
 def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
     """
     Parse the raw attribute region of a start tag and produce standardized
     attributes:
 
-    - attribute values with unclosed quotes are closed at the tag end;
+    - a value opening with a quote closes at the first quote of the same
+      class (ASCII and fullwidth double quotes form one class, ASCII and
+      fullwidth single quotes the other) that leaves a non-empty value or
+      whitespace/end after it and is not followed by a stray quote or an
+      implausible attribute start; other candidates are skipped; the
+      content may span whitespace, and the pair of quotes is removed;
+    - attribute values with unclosed quotes extend to the end of the region;
     - attribute names are cleaned of stray quotes and illegal characters,
       empty names are discarded;
     - unquoted values are captured up to the next whitespace / tag end;
@@ -1547,53 +1680,8 @@ def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
 
         value = ''
         if k < n and inner[k] == '=':
-            vpos = k + 1
-            q = vpos
-            while q < n and inner[q].isspace():
-                q += 1
-            had_space = q > vpos
-
-            if q < n and inner[q] in ('"', "'"):
-                quote = inner[q]
-                close = inner.find(quote, q + 1)
-                if close != -1:
-                    # 如果 `=` 后出现空格，且引号片段后面紧跟 `=`，
-                    # 那么这个引号片段更可能是下一个属性名（如 `A= "B"="x"`），
-                    # 当前属性的值为空，而不是把引号片段当成值。
-                    is_name_like = False
-                    if had_space:
-                        after = close + 1
-                        while after < n and inner[after].isspace():
-                            after += 1
-                        is_name_like = after < n and inner[after] == '='
-                    if is_name_like:
-                        value = ''
-                        i = q
-                    else:
-                        value = inner[q + 1:close]
-                        i = close + 1
-                else:
-                    value = inner[q + 1:]
-                    i = n
-            elif q >= n:
-                value = ''
-                i = n
-            else:
-                token_end = q
-                while token_end < n and not inner[token_end].isspace():
-                    token_end += 1
-
-                token = inner[q:token_end]
-
-                if had_space and '=' in token:
-                    # 形如 `A= A=""`：A 是空值，后面的 A="" 是下一个属性。
-                    value = ''
-                    i = q
-                else:
-                    value = token
-                    i = token_end
+            value, i = _parse_attr_value(inner, k + 1)
         else:
-            # Attribute without '=': keep it with an empty value
             i = k
 
         if name and name not in attrs:
@@ -1743,7 +1831,10 @@ def _parse_xml_tag(
                 return ParsedTag('self_close', name, full_tag, i, j + 1)
             return ParsedTag('start', name, full_tag, i, j + 1)
 
-        if c.isspace() or c in '=/':
+        # Fullwidth quotes (double and single) are skipped as ordinary
+        # characters: they never act as quote delimiters during tag scanning,
+        # only while parsing attribute values.
+        if c.isspace() or c in '=/“”‘’':
             j += 1
             continue
 

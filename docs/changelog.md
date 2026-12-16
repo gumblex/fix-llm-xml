@@ -1,11 +1,14 @@
 ## 1.4
 
 * 移除 `lxml` 与 `xmltodict` 依赖，改用基于标准库 `xml.parsers.expat` 的内置安全解析器：禁用实体声明与外部实体，不解析 namespace，`ns:tag` 原样作为标签名。
-* `parse_xml` 采用双路径解析：合法 XML 直接快速解析，失败时自动修复后解析；`text_tags` 中的标签若包含子元素，直接从原始输入提取内容子串，保证文本完整。
-* `parse_xml` 选项显式化：`strip_whitespace`、`process_comments`、`force_list`、`force_cdata`、`attr_prefix`、`cdata_key`、`comment_key`，不再透传第三方解析器参数。
+* `parse_xml` 仅支持这些原 `xmltodict` 参数：`strip_whitespace`、`process_comments`、`force_list`、`force_cdata`、`attr_prefix`、`cdata_key`、`comment_key`。
 * `get_xml_tag_text` 新增 `cdata_key`、`list_sep` 参数；列表值递归提取各项文本，过滤空串后用 `list_sep` 连接。
-* `fix_xml_with_text_tags` 拆分为 `build_xml_tree`（建树）与 `serialize_xml_tree`（序列化）两个公开函数，原函数保留为组合入口，行为不变。
 * 纯文本标签内容中的 CDATA 块仅当以严格 `<![CDATA[` 开始、且在本标签闭合前存在严格 `]]>` 结束标记时整块识别；变体写法按普通文本处理。
+* 收紧 CDATA 起始识别：`<![CDATA[`、`<![CDATA`、末位左方括号误写为 `>`、`(`、`{`。
+* 收紧 CDATA 结束识别：仅 `</CDATA>`、`]]>`、`]]`、`]>` 四种（允许末尾空白）；不再去除内容末尾的单个 `]`。
+* CDATA 起始标签关闭边界修复：`]]>`（可带尾随空白）后紧邻同名开始标签时，在该结束标记处关闭当前标签。
+* 关闭标签名兼容连字符与下划线互换写法（如 `result-summary` 与 `result_summary`），以开始标签名输出。
+* 属性值支持全角引号。
 
 ## 1.3
 

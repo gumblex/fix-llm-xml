@@ -859,25 +859,32 @@ class TestFixXmlCdataStartTags(unittest.TestCase):
 
     def test_nonstandard_cdata_prefix_recognized(self):
         """Non-standard CDATA-like prefixes are recognized and converted to standard CDATA"""
-        xml = "<root><code><[CDATA[hello world]]></code></root>"
+        xml = "<root><code><![CDATA>hello world]]></code></root>"
         result = fix_llm_xml.fix_xml_with_text_tags(xml, ["code"])
         self.assertIn("<![CDATA[hello world]]>", result)
 
     def test_malformed_cdata_prefix_normalized(self):
         """Malformed CDATA prefixes are normalized to standard format"""
-        xml = "<text><<CDATA[some data with <inner> tag]]></text>"
+        xml = "<text><![CDATA>some data with <inner> tag]]></text>"
         result = fix_llm_xml.fix_xml_with_text_tags(xml, ['text'])
         expected = "<text><![CDATA[some data with <inner> tag]]></text>"
         self.assertEqual(expected, result)
+
+    def test_non_whitelisted_cdata_prefix_stays_text(self):
+        """Non-whitelisted CDATA-like prefixes after a start tag stay plain text"""
+        cdata_end = ']]' + '>'
+        for prefix in ('<[CDATA[', '<!CDATA[', '<<CDATA[', '<CDATA['):
+            xml = '<root><code>' + prefix + 'hello world' + cdata_end + '</code></root>'
+            fixed = fix_llm_xml.fix_xml_with_text_tags(xml, ['code'])
+            self.assertEqual(ET.fromstring(fixed).find('code').text,
+                             prefix + 'hello world' + cdata_end)
 
     def test_compatibility_cdata_closing_recognized(self):
         """Compatibility CDATA closing markers (e.g. </CDATA></tag>) are recognized"""
         cases = (
             "<root><code><![CDATA[hello world</CDATA></code></root>",
-            "<root><code><![CDATA[hello world]>></code></root>",
             "<root><code><![CDATA[hello world]></code></root>",
             "<root><code><![CDATA[hello world]]</code></root>",
-            "<root><code><![CDATA[hello world]</code></root>",
         )
         for xml in cases:
             result = fix_llm_xml.fix_xml_with_text_tags(xml, ["code"])
@@ -902,6 +909,15 @@ class TestFixXmlCdataStartTags(unittest.TestCase):
         expected = "<root><file><![CDATA[abc]]></file><other>x</other></root>"
         self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml, []), expected)
 
+    def test_single_trailing_bracket_before_close_is_kept(self):
+        """A lone ] before the closing tag is kept; a ]] residue is still stripped"""
+        xml = '<root><notes><![CDATA[## 备忘列表 [项目清单]</notes></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, ['notes'])
+        self.assertEqual(ET.fromstring(fixed).find('notes').text,
+                         '## 备忘列表 [项目清单]')
+        xml = '<root><notes><![CDATA[内容小结]]</notes></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, ['notes'])
+        self.assertEqual(ET.fromstring(fixed).find('notes').text, '内容小结')
 
     def test_cdata_header_without_bracket(self):
         """A CDATA header missing the opening bracket is completed to the standard form"""
@@ -1276,12 +1292,15 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
         self.assertEqual(parsed[0], 'start')
         self.assertEqual(parsed[2], '<item name="test>')
 
-    def test_trailing_brackets_are_removed(self):
-        for content in ('a]', 'a]]'):
-            with self.subTest(content=content):
-                xml = f'<A><B><![CDATA[{content}</B></A>'
-                fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
-                self.assertEqual(self._text_of(fixed, 'B'), 'a')
+    def test_trailing_double_bracket_is_removed(self):
+        xml = '<A><B><![CDATA[a]]</B></A>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self.assertEqual(self._text_of(fixed, 'B'), 'a')
+
+    def test_trailing_single_bracket_is_kept(self):
+        xml = '<A><B><![CDATA[a]</B></A>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self.assertEqual(self._text_of(fixed, 'B'), 'a]')
 
     def test_predefined_and_numeric_entities_roundtrip_once(self):
         cases = {'&quot;': '"', '&apos;': "'", '&lt;': '<',
@@ -1298,6 +1317,177 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
         self._assert_parseable(fixed)
         self.assertIn('&amp;foo;', fixed)
         self.assertEqual(self._text_of(fixed, 'B'), '&foo;')
+
+    def test_residue_before_same_name_start_closes_node(self):
+        # A CDATA-end residue right before a same-name start tag closes the
+        # current node, recovering consecutive sibling nodes.
+        end = ']]' + '>'
+        xml = ('<root><item><![CDATA[first' + end
+               + '<item><![CDATA[second' + end + '</item></root>')
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self._assert_parseable(fixed)
+        root = ET.fromstring(fixed)
+        items = root.findall('item')
+        self.assertEqual([text_of(item) for item in items], ['first', 'second'])
+
+    def test_same_name_example_without_residue_stays_in_content(self):
+        # Without a residue before it, a same-name tag is plain content.
+        xml = '<root><item><![CDATA[example <item> tag</root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self._assert_parseable(fixed)
+        root = ET.fromstring(fixed)
+        items = root.findall('item')
+        self.assertEqual(len(items), 1)
+        self.assertEqual(text_of(items[0]), 'example <item> tag')
+
+    def test_variant_close_tag_closes_cdata_node(self):
+        # A close tag with hyphen/underscore swapped closes the node like the
+        # exact spelling when a CDATA-end residue precedes it.
+        end = ']]' + '>'
+        xml = ('<root>'
+               '<entry-item><![CDATA[one' + end + '</entry_item>'
+               '<entry-item><![CDATA[two' + end + '</entry-item>'
+               '</root>')
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self._assert_parseable(fixed)
+        root = ET.fromstring(fixed)
+        summaries = root.findall('entry-item')
+        self.assertEqual([text_of(s) for s in summaries], ['one', 'two'])
+
+    def test_variant_close_tag_matches_stack_node(self):
+        # The swapped spelling also matches a normal structural node.
+        xml = '<root><item-a>outer<item-a>inner</item_a>middle</item-a></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        self._assert_parseable(fixed)
+        root = ET.fromstring(fixed)
+        outer = root.find('item-a')
+        self.assertEqual(outer.text, 'outer')
+        inner = outer.find('item-a')
+        self.assertEqual(inner.text, 'inner')
+        self.assertEqual(inner.tail, 'middle')
+
+    def test_compatible_residue_before_same_name_start_stays_in_content(self):
+        # 兼容格式的结束残留（非精确标准结束标记）后接同名开始标签时，
+        # 不触发提前关闭，同名标签保留为当前节点的内容。
+        xml = (
+            '<root><list>'
+            '<entry><![CDATA[alpha]]<entry>beta]]></entry>'
+            '</list></root>'
+        )
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        root = ET.fromstring(fixed)
+        entries = root.find('list').findall('entry')
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].text, 'alpha]]<entry>beta')
+
+    def test_standard_residue_with_space_before_same_name_start_closes_node(self):
+        # 精确标准结束标记后带空白再接同名开始标签时，仍提前关闭为同级节点。
+        xml = (
+            '<root><list>'
+            '<entry><![CDATA[alpha]]> <entry><![CDATA[beta]]></entry>'
+            '</list></root>'
+        )
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
+        root = ET.fromstring(fixed)
+        entries = root.find('list').findall('entry')
+        self.assertEqual([e.text for e in entries], ['alpha', 'beta'])
+
+
+class TestFullwidthQuoteAttributes(unittest.TestCase):
+    def test_fullwidth_quoted_values_are_unwrapped(self):
+        # 全角引号包裹的值按同类引号闭合，去除首尾引号，值内空白保留；
+        # 全角引号开头、ASCII 引号结尾的值同样闭合。
+        xml = '<root><item name=“alpha beta” path=“src” count=“3” note=“x"></item></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<item name="alpha beta" path="src" count="3" note="x">', fixed)
+
+    def test_fullwidth_single_quote_class(self):
+        # 全角单引号与 ASCII 单引号属同一类，可互相开闭并去除首尾引号。
+        xml = "<root><item label=‘alpha beta’ tail=’gamma'></item></root>"
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<item label="alpha beta" tail="gamma">', fixed)
+
+    def test_mixed_ascii_fullwidth_value_closes_at_same_class(self):
+        # ASCII 引号开头、全角引号结尾的值在同类引号处闭合，
+        # 不吞并后续属性，也不产生空名伪属性。
+        xml = ('<root><item kind="plan" title="阶段安排” target="K7" '
+               'ref="17-3"></item></root>')
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<item kind="plan" title="阶段安排" target="K7" ref="17-3">', fixed)
+
+    def test_mixed_quote_name_with_equals_value_shape(self):
+        # 名称值以 ASCII 引号开头、全角引号结尾，名称恢复为纯值；后续
+        # 值的最近闭合候选后紧跟引号、无法构成属性接续，跳过该候选并
+        # 闭合到更远的同类引号，孤立引号保留在属性值内。
+        xml = '<root><task name="publish” goal_id=" K7="" steps="1;2;3"></task></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<task name="publish" goal_id=" K7=&quot;" steps="1;2;3">', fixed)
+
+    def test_wellformed_fullwidth_quote_values_unchanged(self):
+        # 严格良构文档中的全角引号属性值在修复后原样保留，不被改写。
+        samples = [
+            '<A A="“"/>',
+            '<root><item a="x" b="“"/></root>',
+            '<root><item name="“x”"/></root>',
+            '<root><item name="“alpha beta”"/></root>',
+        ]
+        for xml in samples:
+            self.assertEqual(fix_llm_xml.fix_xml_with_text_tags(xml), xml)
+
+    def test_mixed_quote_value_before_next_attribute_splits(self):
+        # ASCII 引号开头、全角引号结尾的值后紧跟另一属性时，修复路径在
+        # 全角引号处闭合取值并保留后续属性。
+        xml = '<root><item title="阶段安排” target="K7"></item></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<item title="阶段安排" target="K7">', fixed)
+
+    def test_multiline_tag_with_fullwidth_values(self):
+        # 属性跨行书写且值内含换行时，各属性仍完整解析。
+        xml = ('<root><item name=“alpha”\n'
+               '  first=“1” last=“9” note=“x\ny”></item></root>')
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('name="alpha"', fixed)
+        self.assertIn('first="1"', fixed)
+        self.assertIn('last="9"', fixed)
+        self.assertIn('note="x\ny"', fixed)
+
+    def test_unclosed_fullwidth_value_falls_back(self):
+        # 未闭合的全角引号值取到属性区末尾并去掉起始引号。
+        xml = '<root><item name=“alpha/beta></item></root>'
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml)
+        self.assertIn('<item name="alpha/beta">', fixed)
+
+    def test_truncated_tag_with_fullwidth_quotes_stays_text(self):
+        # 文件尾截断的标签候选保留为正文文本。
+        xml = '<root><memo>段落文字 <task name=“alpha/beta”'
+        data = fix_llm_xml.parse_xml(xml, root='root', text_tags=['memo'], strip_whitespace=False)
+        self.assertTrue(data['root']['memo'].endswith('<task name=“alpha/beta”'))
+
+    def test_quotes_in_content_unchanged(self):
+        # 正文与 CDATA 中的各类引号不作处理。
+        xml = (
+            '<root><memo>计划写明“今天完成”。</memo>'
+            '<code><![CDATA[输出 “abc” 与 ‘def’ 结束' + ']]' + '></code></root>'
+        )
+        data = fix_llm_xml.parse_xml(xml, root='root', text_tags=['memo', 'code'], strip_whitespace=False)
+        self.assertEqual(data['root']['memo'], '计划写明“今天完成”。')
+        self.assertEqual(data['root']['code'], '输出 “abc” 与 ‘def’ 结束')
+
+    def test_fullwidth_tag_with_cdata_content_kept(self):
+        # 含全角引号属性的标签进入结构，属性标准化，CDATA 内容保留。
+        xml = (
+            '<root><tasks>'
+            '<task name=“load” first=“10” last=“20”>'
+            '<![CDATA[app/worker.py' + ']]' + '></task>'
+            '<task name=“scan” path=“src” context=“3”>'
+            '<![CDATA[示例文本' + ']]' + '></task>'
+            '</tasks></root>'
+        )
+        fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=['task'])
+        self.assertIn('<task name="load" first="10" last="20">', fixed)
+        self.assertIn('<task name="scan" path="src" context="3">', fixed)
+        self.assertIn('app/worker.py', fixed)
+        self.assertIn('示例文本', fixed)
 
 
 if __name__ == "__main__":

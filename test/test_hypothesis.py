@@ -21,7 +21,7 @@ st_tag_name = st.from_regex(r'[a-zA-Z_][a-zA-Z0-9_.-]*', fullmatch=True)
 st_char_no_controls = st.characters(codec='utf-8', exclude_categories=('Cc',))
 
 _XML_NAME_CHAR_RE = re.compile(
-    '[' + fix_llm_xml._XML_NAME_START_CLASS + fix_llm_xml._XML_NAME_CHAR_CLASS + ']'
+    '[' + fix_llm_xml.XML_NAME_START_CLASS + fix_llm_xml.XML_NAME_CHAR_CLASS + ']'
 )
 
 
@@ -38,7 +38,7 @@ st_nonempty_non_cdata_prefix = st.text(
     min_size=1,
     max_size=20,
 ).filter(
-    lambda s: fix_llm_xml.CDATA_PREFIX_RE.match(s) is None
+    lambda s: fix_llm_xml.CDATA_TEXT_PREFIX_RE.match(s) is None
 )
 
 
@@ -193,12 +193,12 @@ def xml_with_text_tag(
     if use_cdata:
         if malformed_cdata:
             cdata_prefix = draw(st.sampled_from(
-                ['<CDATA[', '[CDATA[', '<![cdata[', '<!CDATA[']))
+                ['<![cdata[', '<![CDATA>', '<![CDATA(', '<![CDATA{']))
             inner = f"{cdata_prefix}{content}]]>"
         else:
             inner = f"<![CDATA[{content}]]>"
     else:
-        assume(not fix_llm_xml.CDATA_PREFIX_RE.match(content))
+        assume(not fix_llm_xml.CDATA_TEXT_PREFIX_RE.match(content))
         inner = content
 
     open_tag = f"<{root}><{tname}>"
@@ -907,22 +907,22 @@ class TestCdataStartTag(unittest.TestCase):
     @given(xml_with_cdata_tag(close_style='plain'))
     def test_cdata_plain_close(self, case):
         """Plain `</name>` without any CDATA end works and outputs standard CDATA."""
-        # v1.3 起关闭标签前紧邻的裸 `]` / `]]` 会被当作 CDATA 结束残留删除，
-        # 该行为由 bracket* 用例覆盖；这里排除结尾 `]` 以保持本用例语义
-        assume(not case['content'].endswith(']'))
+        # 关闭标签前紧邻的 `]]` 会被当作 CDATA 结束残留删除，
+        # 该行为由 double_bracket 等用例覆盖；这里排除该结尾以保持本用例语义
+        assume(not case['content'].endswith(']]'))
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
         extracted = parse_and_extract_text(fixed, case['tname'])
         self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
 
     @given(xml_with_cdata_tag(close_style='bracket'))
     def test_cdata_bracket_close(self, case):
-        """v1.3: a bare `]` right before the close tag is stripped as CDATA-end
-        residue and the output uses the standard `]]>` form."""
+        """A bare `]` right before the close tag is kept as content since it is
+        not CDATA-end residue. The output uses the standard CDATA end form."""
         fixed = fix_llm_xml.fix_xml_with_text_tags(case['xml'], text_tags=[])
         self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         self.assertIn(fix_llm_xml.CDATA_END + f"</{case['tname']}>", fixed)
         extracted = parse_and_extract_text(fixed, case['tname'])
-        self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content']))
+        self.assertEqual(unescape_cdata(extracted), unescape_cdata(case['content'] + ']'))
 
     @given(xml_with_cdata_tag(close_style='double_bracket'))
     def test_cdata_double_bracket_close(self, case):
@@ -1072,15 +1072,14 @@ class TestNativeCdata(unittest.TestCase):
         st_tag_name,
         st.text(alphabet=st_text_char, max_size=30).filter(
             lambda s: ']]>' not in s and not s.endswith(']')),
-        st.sampled_from([']', ']]']),
     )
     def test_native_cdata_trailing_bracket_residue_stripped(
-            self, root, tname, content, residue):
-        """v1.3: bare `]` / `]]` left before the closing tag of an unterminated
-        native CDATA section are stripped as CDATA-end residue."""
+            self, root, tname, content):
+        """Bare `]]` left before the closing tag of an unterminated native
+        CDATA section is stripped as CDATA-end residue."""
         assume(root != tname)
         assume('</' not in content)
-        xml = f"<{root}><{tname}>x<![CDATA[{content}{residue}</{tname}></{root}>"
+        xml = f"<{root}><{tname}>x<![CDATA[{content}]]</{tname}></{root}>"
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
         self.assertTrue(is_parseable_by_etree(fixed), f"xml.etree cannot parse: {fixed!r}")
         root_elem = ET.fromstring(fixed)

@@ -20,7 +20,7 @@ Validated by **over 100 random tests** and numerous real-world scenarios, it eas
 - 📃 **Text Content Preservation** – Automatically escapes and retains original text content for user-specified plaintext tags (and CDATA content), preventing content from being misparsed as XML structures.
 - 🔧 **Automatic Tag Structure Repair** – Completes missing closing tags, discards redundant closing tags; when mismatched closing tags are encountered, it prioritizes closing the current layer to preserve as much subsequent content as possible.
 - 📦 **CDATA Compatibility Processing** – Recognizes both standard and common malformed CDATA syntax, standardizes CDATA section output, and safely handles internal `]]>` sequences.
-- 🧷 **Automatic Attribute Repair** – Completes unclosed quotes, adds quotes to unquoted attribute values, escapes special characters in attribute values, and removes duplicate attributes.
+- 🧷 **Automatic Attribute Repair** – Completes unclosed quotes, adds quotes to unquoted attribute values, escapes special characters in attribute values, handles fullwidth quotation marks, and removes duplicate attributes.
 - 🌍 **Namespace Support** – Supports tags with namespace prefixes (e.g. `ns:code`).
 - 🧪 **Comprehensively Tested** – Combines traditional unit testing with property-based random testing to cover a wide range of extreme and corrupted input scenarios.
 - 📁 **Zero Dependencies** – Built entirely on the Python standard library (`xml.parsers.expat`), suitable for production environments.
@@ -177,8 +177,8 @@ For example, if downstream users want to use a different XML parser, they can di
 - `str`: Valid XML string after repair.
 
 **Core Behaviors**:
-- Automatically closes unclosed regular tags, discards redundant or mismatched closing tags; when mismatched closing tags are encountered, it prioritizes closing the current layer to avoid swallowing subsequent content.
-- Repairs start tag attributes: completes unclosed quotes, adds double quotes to unquoted attribute values, cleans illegal attribute names, escapes special characters in attribute values, keeps the first occurrence of duplicate attributes, and strips all attributes from end tags.
+- Automatically closes unclosed regular tags, discards redundant or mismatched closing tags; when mismatched closing tags are encountered, it prioritizes closing the current layer to avoid swallowing subsequent content. Closing tags whose names differ only in hyphen/underscore usage are matched to the corresponding open tag.
+- Repairs start tag attributes: completes unclosed quotes, adds double quotes to unquoted attribute values, cleans illegal attribute names, escapes special characters in attribute values, keeps the first occurrence of duplicate attributes, and strips all attributes from end tags. Fixes attribute values written with fullwidth quotation marks.
 - For plaintext tags listed in `text_tags` (that are not immediately followed by a CDATA opening prefix): content is escaped as standard XML text; any malformed CDATA syntax inside is treated as regular text, and will not switch to CDATA parsing mode.
 - For any tag that is immediately followed by a standard or malformed CDATA opening prefix: its content is processed as CDATA regardless of whether it is listed in `text_tags`. Output is standardized as proper CDATA sections, internal `]]>` sequences are safely escaped, and valid or suspected CDATA end markers are properly cleaned.
 - Valid native CDATA sections inside regular structural tags are preserved unchanged.
@@ -210,7 +210,7 @@ Guidelines for handling plaintext content:
 This library is especially good at handling the following common LLM output errors:
 
 - Unescaped special characters: `1 < 2` appears in regular text tags.
-- Incorrectly written CDATA: `<CDATA[`, `[CDATA[`, `]>` etc.
+- Incorrectly written CDATA: `<![CDATA>` (mistyped final bracket), missing `]]>`, `]>` etc.
 - Nested XML content is incorrectly wrapped into the same tag.
 - Missing closing tags, or extra redundant closing tags.
 - Unclosed quotes in start tag attributes, unquoted attribute values, illegal attribute names, duplicate attributes, or attributes attached to end tags.
