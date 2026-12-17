@@ -1321,9 +1321,7 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
     def test_residue_before_same_name_start_closes_node(self):
         # A CDATA-end residue right before a same-name start tag closes the
         # current node, recovering consecutive sibling nodes.
-        end = ']]' + '>'
-        xml = ('<root><item><![CDATA[first' + end
-               + '<item><![CDATA[second' + end + '</item></root>')
+        xml = '<root><item><![CDATA[first]]><item><![CDATA[second]]></item></root>'
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
         self._assert_parseable(fixed)
         root = ET.fromstring(fixed)
@@ -1343,10 +1341,9 @@ class TestInvalidTagDegradesToTextRegression(unittest.TestCase):
     def test_variant_close_tag_closes_cdata_node(self):
         # A close tag with hyphen/underscore swapped closes the node like the
         # exact spelling when a CDATA-end residue precedes it.
-        end = ']]' + '>'
         xml = ('<root>'
-               '<entry-item><![CDATA[one' + end + '</entry_item>'
-               '<entry-item><![CDATA[two' + end + '</entry-item>'
+               '<entry-item><![CDATA[one]]></entry_item>'
+               '<entry-item><![CDATA[two]]></entry-item>'
                '</root>')
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=[])
         self._assert_parseable(fixed)
@@ -1467,7 +1464,7 @@ class TestFullwidthQuoteAttributes(unittest.TestCase):
         # 正文与 CDATA 中的各类引号不作处理。
         xml = (
             '<root><memo>计划写明“今天完成”。</memo>'
-            '<code><![CDATA[输出 “abc” 与 ‘def’ 结束' + ']]' + '></code></root>'
+            '<code><![CDATA[输出 “abc” 与 ‘def’ 结束]]></code></root>'
         )
         data = fix_llm_xml.parse_xml(xml, root='root', text_tags=['memo', 'code'], strip_whitespace=False)
         self.assertEqual(data['root']['memo'], '计划写明“今天完成”。')
@@ -1478,9 +1475,9 @@ class TestFullwidthQuoteAttributes(unittest.TestCase):
         xml = (
             '<root><tasks>'
             '<task name=“load” first=“10” last=“20”>'
-            '<![CDATA[app/worker.py' + ']]' + '></task>'
+            '<![CDATA[app/worker.py]]></task>'
             '<task name=“scan” path=“src” context=“3”>'
-            '<![CDATA[示例文本' + ']]' + '></task>'
+            '<![CDATA[示例文本]]></task>'
             '</tasks></root>'
         )
         fixed = fix_llm_xml.fix_xml_with_text_tags(xml, text_tags=['task'])

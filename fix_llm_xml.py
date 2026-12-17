@@ -8,12 +8,9 @@ LLM output scenarios.
 """
 import re
 import enum
-from typing import (
-    Any, Dict, List, Optional, Tuple,
-    Set, Union, NamedTuple,
-)
 from bisect import bisect_right
 from collections.abc import Collection, Iterable
+from typing import Any, Dict, List, Optional, Tuple, Set, Union, NamedTuple
 from xml.parsers import expat
 
 VERSION = '1.4'
@@ -91,8 +88,6 @@ TRAILING_CDATA_END_RE = re.compile(
 )
 # Entity tail shared by the valid-entity and invalid-ampersand regexes
 _XML_ENTITY_TAIL = r'(?:#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);'
-# Regex to detect valid XML entities (e.g. &lt;, &#160;, &#xA0;)
-XML_ENTITY_RE = re.compile('&' + _XML_ENTITY_TAIL)
 # A legal entity reference with its body captured, used for one-time decoding
 XML_ENTITY_REF_RE = re.compile(r'&(#[0-9]{1,6}|#x[0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);')
 # The five predefined XML entities, referenced by one-time decoding
@@ -379,7 +374,7 @@ def parse_xml(
 
 def fix_xml_with_text_tags(xml: str, text_tags: Iterable[str] = ()) -> str:
     """
-    Repair malformed XML via a single fault-tolerant tree construction (design §4-§8).
+    Repair malformed XML via a single fault-tolerant tree construction.
 
     Handles the following common LLM XML errors:
     - Unescaped special characters (<, >, &) in plain text content
@@ -728,15 +723,14 @@ class ExpatParser:
         self._stack[-1].content.append(Comment(data))
 
 
-def _parsed_tree_to_document(
-    document: ParsedElement,
+def _convert_parsed_content(
+    items: Iterable[Union[ParsedElement, Text, Comment]],
     text_tags: Set[str],
     source: bytes,
-) -> Element:
-    """Normalize the expat tree into the path-independent semantic tree."""
+) -> List[_SemanticContent]:
+    """Convert parsed content items into the semantic tree."""
     content: List[_SemanticContent] = []
-
-    for item in document.content:
+    for item in items:
         if isinstance(item, ParsedElement):
             content.append(
                 _parsed_element_to_document(item, text_tags, source)
@@ -745,7 +739,18 @@ def _parsed_tree_to_document(
             content.append(Comment(item.body))
         else:
             content.append(Text(item.text))
+    return content
 
+
+def _parsed_tree_to_document(
+    document: ParsedElement,
+    text_tags: Set[str],
+    source: bytes,
+) -> Element:
+    """Normalize the expat tree into the path-independent semantic tree."""
+    content = _convert_parsed_content(
+        document.content, text_tags, source
+    )
     return Element(document.name, dict(document.attrs), content)
 
 
@@ -774,26 +779,23 @@ def _parsed_element_to_document(
             [Text(_decode_text_with_cdata(raw))],
         )
 
-    content: List[_SemanticContent] = []
-    for item in node.content:
-        if isinstance(item, ParsedElement):
-            content.append(
-                _parsed_element_to_document(item, text_tags, source)
-            )
-        elif isinstance(item, Comment):
-            content.append(Comment(item.body))
-        else:
-            content.append(Text(item.text))
-
+    content = _convert_parsed_content(
+        node.content, text_tags, source
+    )
     return Element(node.name, dict(node.attrs), content)
+
+
+def _decode_attrs(attrs: Dict[str, str]) -> Dict[str, str]:
+    """Decode XML entities in attribute values exactly once."""
+    return {
+        key: _decode_entities(value)
+        for key, value in attrs.items()
+    }
 
 
 def _repair_tree_to_document(node: RepairNode) -> Element:
     """Normalize a repair tree into the path-independent semantic tree."""
-    attrs = {
-        key: _decode_entities(value)
-        for key, value in node.attrs.items()
-    }
+    attrs = _decode_attrs(node.attrs)
     content: List[_SemanticContent] = []
 
     for item in node.content:
@@ -809,10 +811,7 @@ def _repair_tree_to_document(node: RepairNode) -> Element:
         elif isinstance(item, SelfClosingTag):
             content.append(Element(
                 item.name,
-                {
-                    key: _decode_entities(value)
-                    for key, value in item.attrs.items()
-                },
+                _decode_attrs(item.attrs),
             ))
         else:
             content.append(Comment(item.body))
@@ -1007,6 +1006,13 @@ def _next_close_after_pos(
     return positions[idx]
 
 
+def _iter_ancestors(node: RepairNode) -> Iterable[RepairNode]:
+    parent = node.parent
+    while parent is not None and parent.name != 'document':
+        yield parent
+        parent = parent.parent
+
+
 def _can_close_later(
     node: RepairNode,
     pos: int,
@@ -1017,23 +1023,29 @@ def _can_close_later(
         return False
 
     next_ancestor = None
-    parent = node.parent
-    while parent is not None and parent.name != 'document':
+    for parent in _iter_ancestors(node):
         nxt = _next_close_after_pos(closes_of, parent.name, pos)
         if nxt is not None and (next_ancestor is None or nxt < next_ancestor):
             next_ancestor = nxt
-        parent = parent.parent
 
     return next_ancestor is None or next_own < next_ancestor
 
 
 def _is_ancestor_name(node: RepairNode, name: str) -> bool:
-    parent = node.parent
-    while parent is not None and parent.name != 'document':
-        if parent.name == name:
-            return True
-        parent = parent.parent
-    return False
+    return any(parent.name == name for parent in _iter_ancestors(node))
+
+
+def _find_open_index(stack: List[RepairFrame], name: str) -> Optional[int]:
+    for idx in range(len(stack) - 1, 0, -1):
+        if stack[idx].node.name == name:
+            return idx
+
+    variant = name.translate(CLOSE_NAME_VARIANT_TRANS)
+    if variant != name:
+        for idx in range(len(stack) - 1, 0, -1):
+            if stack[idx].node.name == variant:
+                return idx
+    return None
 
 
 def _handle_end_tag(
@@ -1052,21 +1064,7 @@ def _handle_end_tag(
         False if this closing tag is outside the tag stack and should be
         preserved as plain text.
     """
-    match_idx = None
-    for idx in range(len(stack) - 1, 0, -1):
-        if stack[idx].node.name == name:
-            match_idx = idx
-            break
-
-    if match_idx is None:
-        # Retry with hyphen/underscore swapped before treating the closing
-        # tag as unmatched.
-        variant = name.translate(CLOSE_NAME_VARIANT_TRANS)
-        if variant != name:
-            for idx in range(len(stack) - 1, 0, -1):
-                if stack[idx].node.name == variant:
-                    match_idx = idx
-                    break
+    match_idx = _find_open_index(stack, name)
 
     is_abnormal_root_close = False
     if match_idx == 1:
@@ -1511,12 +1509,7 @@ def _escape_attr_value(value: str) -> str:
     Escape characters that would break a double-quoted XML attribute value
     (<, >, "), preserving already valid XML entities.
     """
-    return (
-        INVALID_XML_AMP_RE.sub('&amp;', value)
-        .replace('<', '&lt;')
-        .replace('>', '&gt;')
-        .replace('"', '&quot;')
-    )
+    return _escape_xml_entity(value).replace('"', '&quot;')
 
 
 def _strip_trailing_cdata_ends(s: str) -> str:
@@ -1637,20 +1630,7 @@ def _parse_attr_value(inner: str, value_pos: int) -> Tuple[str, int]:
 
 def _parse_and_fix_attributes(inner: str) -> Dict[str, str]:
     """
-    Parse the raw attribute region of a start tag and produce standardized
-    attributes:
-
-    - a value opening with a quote closes at the first quote of the same
-      class (ASCII and fullwidth double quotes form one class, ASCII and
-      fullwidth single quotes the other) that leaves a non-empty value or
-      whitespace/end after it and is not followed by a stray quote or an
-      implausible attribute start; other candidates are skipped; the
-      content may span whitespace, and the pair of quotes is removed;
-    - attribute values with unclosed quotes extend to the end of the region;
-    - attribute names are cleaned of stray quotes and illegal characters,
-      empty names are discarded;
-    - unquoted values are captured up to the next whitespace / tag end;
-    - the first occurrence wins for duplicated attribute names.
+    Parse the raw attribute region of a start tag and return standardized attributes.
     """
     attrs: Dict[str, str] = {}
     i = 0
@@ -1740,7 +1720,7 @@ def _parse_xml_tag(
 
     Attribute values are scanned quote-aware. A '>' inside an open quote only ends
     the tag when no closing quote appears before the next '<' (i.e. the quote is
-    unclosed, design); this keeps valid values like `title="a>b"` intact
+    unclosed); this keeps valid values like `title="a>b"` intact
     while recovering inputs like `name="test></item>`. An unterminated quote at EOF
     makes the tag extend to the end of the string.
     """

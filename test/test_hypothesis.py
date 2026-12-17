@@ -1340,7 +1340,7 @@ class TestEscapeCdataEnds(unittest.TestCase):
 
 
 class TestEscapeXmlText(unittest.TestCase):
-    """Invariants for fix_llm_xml._escape_xml_text."""
+    """Invariants for fix_llm_xml._escape_xml_entity."""
 
     @given(text_with_combos(combos=('<', '>', '&', '&lt;', '&gt;', '&amp;')))
     def test_no_bare_angle_brackets(self, s):
@@ -1498,7 +1498,7 @@ class TestGetXmlTagText(unittest.TestCase):
     def test_list_items_joined_with_list_sep(self):
         self.assertEqual(fix_llm_xml.get_xml_tag_text(['first', 'second']), 'first\nsecond')
         self.assertEqual(fix_llm_xml.get_xml_tag_text(['a', 'b'], list_sep=' '), 'a b')
-        self.assertEqual(fix_llm_xml.get_xml_tag_text(['', 'kept', None]), 'kept')
+        self.assertEqual(fix_llm_xml.get_xml_tag_text(['', 'kept', None, 'a'], list_sep=' '), 'kept a')
 
     def test_empty_list_returns_empty(self):
         self.assertEqual(fix_llm_xml.get_xml_tag_text([]), '')
